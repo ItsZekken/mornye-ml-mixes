@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: Test, Build & Verify (.sflx)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build & verify deterministic .sflx package
+        run: node scripts/build.mjs --verify
+
+      - name: Run unit & integration tests
+        run: node --test tests/*.test.cjs
+
+      - name: Validate manifest.json, SHA-256, and .sflx archive contents
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            if (!manifest.name || !manifest.version || !Array.isArray(manifest.type) || manifest.type.length === 0) {
+              throw new Error("manifest.json missing required fields (name, version, type[])");
+            }
+            const entry = JSON.parse(fs.readFileSync("dist/registry-entry.json", "utf8"));
+            if (entry.id !== manifest.name || entry.name !== manifest.name || entry.version !== manifest.version) {
+              throw new Error("registry-entry.json does not match manifest.json");
+            }
+            if (entry.category !== "integration" || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
+              throw new Error("registry-entry.json has invalid category or sha256");
+            }
+            console.log("Validated manifest & registry-entry:", manifest.name, manifest.version);
+          '
+          (cd dist && sha256sum -c mornye-ml-mixes.sflx.sha256)
+          python3 -c '
+            import zipfile
+            with zipfile.ZipFile("dist/mornye-ml-mixes.sflx", "r") as zf:
+                names = zf.namelist()
+                assert names == ["LICENSE", "icon.png", "index.js", "manifest.json"], f"Unexpected entries: {names}"
+                bad = zf.testzip()
+                assert bad is None, f"Corrupted ZIP entry: {bad}"
+                for info in zf.infolist():
+                    assert info.compress_type == zipfile.ZIP_DEFLATED, f"Not deflated: {info.filename}"
+                    assert info.date_time == (2020, 1, 1, 0, 0, 0), f"Non-deterministic timestamp: {info.filename} {info.date_time}"
+                    assert info.create_system == 3, f"Expected Unix create_system=3, got {info.create_system}"
+                    assert info.external_attr == (0o100644 << 16), f"Unexpected permissions: {oct(info.external_attr >> 16)}"
+                print("Verified .sflx ZIP archive via Python zipfile:", names)
+          '
+
+      - name: Upload built .sflx artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mornye-ml-mixes-sflx
+          path: |
+            dist/mornye-ml-mixes.sflx
+            dist/mornye-ml-mixes.sflx.sha256
+            dist/registry-entry.json
+          retention-days: 14

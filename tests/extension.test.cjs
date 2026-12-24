@@ -1,0 +1,1290 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const zlib = require('node:zlib');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const MANIFEST_PATH = path.join(ROOT_DIR, 'manifest.json');
+const SRC_INDEX_PATH = path.join(ROOT_DIR, 'src', 'index.js');
+const DIST_INDEX_PATH = path.join(ROOT_DIR, 'dist', 'index.js');
+const DIST_SFLX_PATH = path.join(ROOT_DIR, 'dist', 'mornye-ml-mixes.sflx');
+
+const TEST_USER = 'ItsZekken';
+
+// ============================================================================
+// Rich Offline Mock Catalog & Network Router (Zero Real Network Calls)
+// ============================================================================
+
+const ARTISTS = [
+  // Cluster 1: Shoegaze / Dream Pop (morning)
+  {
+    name: 'Slowdive',
+    mbid: '10000001-0000-4000-8000-000000000001',
+    dzId: 101,
+    tags: ['shoegaze', 'dream pop', 'ethereal'],
+    year: 1993,
+    album: { title: 'Souvlaki', rgMbid: '20000001-0000-4000-8000-000000000001', dzId: 1001, year: '1993-05-17', genre: 'Shoegaze' },
+    tracks: [
+      { id: 10001, title: 'Alison', dur: 231, isrc: 'GBBBN9300101' },
+      { id: 10002, title: 'Machine Gun', dur: 268, isrc: 'GBBBN9300102' },
+      { id: 10003, title: '40 Days', dur: 196, isrc: 'GBBBN9300103' },
+      { id: 10004, title: 'When the Sun Hits', dur: 287, isrc: 'GBBBN9300104' },
+      { id: 10005, title: 'Souvlaki Space Station', dur: 358, isrc: 'GBBBN9300105' },
+    ],
+  },
+  {
+    name: 'My Bloody Valentine',
+    mbid: '10000002-0000-4000-8000-000000000002',
+    dzId: 102,
+    tags: ['shoegaze', 'noise pop', 'dream pop'],
+    year: 1991,
+    album: { title: 'Loveless', rgMbid: '20000002-0000-4000-8000-000000000002', dzId: 1002, year: '1991-11-04', genre: 'Shoegaze' },
+    tracks: [
+      { id: 10011, title: 'Only Shallow', dur: 257, isrc: 'GBBBN9100201' },
+      { id: 10012, title: 'When You Sleep', dur: 251, isrc: 'GBBBN9100202' },
+      { id: 10013, title: 'Sometimes', dur: 319, isrc: 'GBBBN9100203' },
+      { id: 10014, title: 'Soon', dur: 418, isrc: 'GBBBN9100204' },
+    ],
+  },
+  // Cluster 2: Art Rock / Alternative (afternoon)
+  {
+    name: 'Radiohead',
+    mbid: '10000003-0000-4000-8000-000000000003',
+    dzId: 103,
+    tags: ['art rock', 'alternative rock', 'experimental rock'],
+    year: 2007,
+    album: { title: 'In Rainbows', rgMbid: '20000003-0000-4000-8000-000000000003', dzId: 1003, year: '2007-10-10', genre: 'Alternative' },
+    tracks: [
+      { id: 10021, title: '15 Step', dur: 237, isrc: 'GBAYE0700301' },
+      { id: 10022, title: 'Bodysnatchers', dur: 242, isrc: 'GBAYE0700302' },
+      { id: 10023, title: 'Nude', dur: 255, isrc: 'GBAYE0700303' },
+      { id: 10024, title: 'Weird Fishes', dur: 318, isrc: 'GBAYE0700304' },
+      { id: 10025, title: 'Reckoner', dur: 290, isrc: 'GBAYE0700305' },
+    ],
+  },
+  {
+    name: 'Thom Yorke',
+    mbid: '10000004-0000-4000-8000-000000000004',
+    dzId: 104,
+    tags: ['art rock', 'alternative rock', 'glitch'],
+    year: 2006,
+    album: { title: 'The Eraser', rgMbid: '20000004-0000-4000-8000-000000000004', dzId: 1004, year: '2006-07-10', genre: 'Alternative' },
+    tracks: [
+      { id: 10031, title: 'The Eraser', dur: 295, isrc: 'GBBKS0600401' },
+      { id: 10032, title: 'Analyse', dur: 242, isrc: 'GBBKS0600402' },
+      { id: 10033, title: 'Black Swan', dur: 289, isrc: 'GBBKS0600403' },
+      { id: 10034, title: 'Harrowdown Hill', dur: 278, isrc: 'GBBKS0600404' },
+    ],
+  },
+  // Cluster 3: Jazz / Bebop (evening)
+  {
+    name: 'Miles Davis',
+    mbid: '10000005-0000-4000-8000-000000000005',
+    dzId: 105,
+    tags: ['jazz', 'modal jazz', 'cool jazz'],
+    year: 1959,
+    album: { title: 'Kind of Blue', rgMbid: '20000005-0000-4000-8000-000000000005', dzId: 1005, year: '1959-08-17', genre: 'Jazz' },
+    tracks: [
+      { id: 10041, title: 'So What', dur: 562, isrc: 'USSM15900501' },
+      { id: 10042, title: 'Freddie Freeloader', dur: 586, isrc: 'USSM15900502' },
+      { id: 10043, title: 'Blue in Green', dur: 337, isrc: 'USSM15900503' },
+      { id: 10044, title: 'All Blues', dur: 693, isrc: 'USSM15900504' },
+    ],
+  },
+  {
+    name: 'Bill Evans',
+    mbid: '10000006-0000-4000-8000-000000000006',
+    dzId: 106,
+    tags: ['jazz', 'piano jazz', 'cool jazz'],
+    year: 1961,
+    album: { title: 'Waltz for Debby', rgMbid: '20000006-0000-4000-8000-000000000006', dzId: 1006, year: '1961-06-25', genre: 'Jazz' },
+    tracks: [
+      { id: 10051, title: 'My Foolish Heart', dur: 296, isrc: 'USFI86100601' },
+      { id: 10052, title: 'Waltz for Debby', dur: 418, isrc: 'USFI86100602' },
+      { id: 10053, title: 'Detour Ahead', dur: 455, isrc: 'USFI86100603' },
+      { id: 10054, title: 'Milestones', dur: 397, isrc: 'USFI86100604' },
+    ],
+  },
+  // Cluster 4: Electronic / IDM (late_night)
+  {
+    name: 'Boards of Canada',
+    mbid: '10000007-0000-4000-8000-000000000007',
+    dzId: 107,
+    tags: ['idm', 'ambient techno', 'downtempo'],
+    year: 1998,
+    album: { title: 'Music Has the Right to Children', rgMbid: '20000007-0000-4000-8000-000000000007', dzId: 1007, year: '1998-04-20', genre: 'Electronic' },
+    tracks: [
+      { id: 10061, title: 'Roygbiv', dur: 151, isrc: 'GBBPW9800701' },
+      { id: 10062, title: 'Turquoise Hexagon Sun', dur: 309, isrc: 'GBBPW9800702' },
+      { id: 10063, title: 'Aquarius', dur: 358, isrc: 'GBBPW9800703' },
+      { id: 10064, title: 'Olson', dur: 91, isrc: 'GBBPW9800704' },
+    ],
+  },
+  {
+    name: 'Aphex Twin',
+    mbid: '10000008-0000-4000-8000-000000000008',
+    dzId: 108,
+    tags: ['idm', 'ambient techno', 'braindance'],
+    year: 1992,
+    album: { title: 'Selected Ambient Works 85-92', rgMbid: '20000008-0000-4000-8000-000000000008', dzId: 1008, year: '1992-11-09', genre: 'Electronic' },
+    tracks: [
+      { id: 10071, title: 'Xtal', dur: 294, isrc: 'BEK019200801' },
+      { id: 10072, title: 'Tha', dur: 546, isrc: 'BEK019200802' },
+      { id: 10073, title: 'Pulsewidth', dur: 226, isrc: 'BEK019200803' },
+      { id: 10074, title: 'Heliosphan', dur: 291, isrc: 'BEK019200804' },
+    ],
+  },
+];
+
+// Discovery artists (not in user's listens, returned via Labs similar-artists & CF recs)
+const DISCOVERY_ARTISTS = [
+  {
+    name: 'Lush',
+    mbid: '10000009-0000-4000-8000-000000000009',
+    dzId: 109,
+    simTo: '10000001-0000-4000-8000-000000000001',
+    tags: ['shoegaze', 'dream pop'],
+    year: 1992,
+    album: { title: 'Spooky', rgMbid: '20000009-0000-4000-8000-000000000009', dzId: 1009, year: '1992-01-27', genre: 'Shoegaze' },
+    tracks: [
+      { id: 10081, title: 'For Love', dur: 210, isrc: 'GBCAD9200901' },
+      { id: 10082, title: 'Superblast', dur: 247, isrc: 'GBCAD9200902' },
+      { id: 10083, title: 'Nothing Natural', dur: 354, isrc: 'GBCAD9200903' },
+    ],
+  },
+  {
+    name: 'Portishead',
+    mbid: '10000010-0000-4000-8000-000000000010',
+    dzId: 110,
+    simTo: '10000003-0000-4000-8000-000000000003',
+    tags: ['art rock', 'trip-hop', 'alternative rock'],
+    year: 1994,
+    album: { title: 'Dummy', rgMbid: '20000010-0000-4000-8000-000000000010', dzId: 1010, year: '1994-08-22', genre: 'Alternative' },
+    tracks: [
+      { id: 10091, title: 'Mysterons', dur: 302, isrc: 'GBF089401001' },
+      { id: 10092, title: 'Sour Times', dur: 251, isrc: 'GBF089401002' },
+      { id: 10093, title: 'Glory Box', dur: 306, isrc: 'GBF089401003' },
+    ],
+  },
+  {
+    name: 'John Coltrane',
+    mbid: '10000011-0000-4000-8000-000000000011',
+    dzId: 111,
+    simTo: '10000005-0000-4000-8000-000000000005',
+    tags: ['jazz', 'modal jazz', 'hard bop'],
+    year: 1965,
+    album: { title: 'A Love Supreme', rgMbid: '20000011-0000-4000-8000-000000000011', dzId: 1011, year: '1965-01-01', genre: 'Jazz' },
+    tracks: [
+      { id: 10101, title: 'Acknowledgement', dur: 463, isrc: 'USGR16501101' },
+      { id: 10102, title: 'Resolution', dur: 440, isrc: 'USGR16501102' },
+      { id: 10103, title: 'Pursuance', dur: 642, isrc: 'USGR16501103' },
+    ],
+  },
+  {
+    name: 'Autechre',
+    mbid: '10000012-0000-4000-8000-000000000012',
+    dzId: 112,
+    simTo: '10000007-0000-4000-8000-000000000007',
+    tags: ['idm', 'ambient techno', 'glitch'],
+    year: 1995,
+    album: { title: 'Tri Repetae', rgMbid: '20000012-0000-4000-8000-000000000012', dzId: 1012, year: '1995-11-06', genre: 'Electronic' },
+    tracks: [
+      { id: 10111, title: 'Dael', dur: 399, isrc: 'GBBPW9501201' },
+      { id: 10112, title: 'Clipper', dur: 513, isrc: 'GBBPW9501202' },
+      { id: 10113, title: 'Eutow', dur: 256, isrc: 'GBBPW9501203' },
+    ],
+  },
+];
+
+// External artists completely absent from user's listens & stats (for unseen-seed getRelatedTracks regression tests)
+const EXTERNAL_UNSEEN_ARTISTS = [
+  {
+    name: 'Queen',
+    mbid: '10000013-0000-4000-8000-000000000013',
+    dzId: 113,
+    tags: ['classic rock', 'glam rock', 'arena rock'],
+    year: 1975,
+    album: { title: 'A Night at the Opera', rgMbid: '20000013-0000-4000-8000-000000000013', dzId: 1013, year: '1975-11-21', genre: 'Rock' },
+    tracks: [
+      { id: 10121, title: 'Bohemian Rhapsody', dur: 354, isrc: 'GBUM71029604' },
+      { id: 10122, title: 'Love of My Life', dur: 217, isrc: 'GBUM71029605' },
+      { id: 10123, title: 'Youre My Best Friend', dur: 172, isrc: 'GBUM71029606' },
+      { id: 10124, title: '39', dur: 211, isrc: 'GBUM71029607' },
+    ],
+  },
+  {
+    name: 'David Bowie',
+    mbid: '10000014-0000-4000-8000-000000000014',
+    dzId: 114,
+    simTo: '10000013-0000-4000-8000-000000000013',
+    tags: ['glam rock', 'classic rock', 'art rock'],
+    year: 1972,
+    album: { title: 'The Rise and Fall of Ziggy Stardust', rgMbid: '20000014-0000-4000-8000-000000000014', dzId: 1014, year: '1972-06-16', genre: 'Rock' },
+    tracks: [
+      { id: 10131, title: 'Starman', dur: 254, isrc: 'USJT11200001' },
+      { id: 10132, title: 'Moonage Daydream', dur: 279, isrc: 'USJT11200002' },
+      { id: 10133, title: 'Ziggy Stardust', dur: 193, isrc: 'USJT11200003' },
+      { id: 10134, title: 'Suffragette City', dur: 205, isrc: 'USJT11200004' },
+    ],
+  },
+];
+
+const ALL_CATALOG_ARTISTS = ARTISTS.concat(DISCOVERY_ARTISTS, EXTERNAL_UNSEEN_ARTISTS);
+
+function buildSyntheticListens(nowSec, opts) {
+  const cfgOpts = opts || {};
+  const listens = [];
+  const day = 86400;
+
+  function makeMeta(artist, trk) {
+    const meta = {
+      track_name: trk.title,
+      artist_name: artist.name,
+      release_name: artist.album.title,
+    };
+    if (!cfgOpts.noMbids) {
+      meta.mbid_mapping = {
+        recording_mbid: `30000001-0000-4000-8000-${String(trk.id).padStart(12, '0')}`,
+        artist_mbids: [artist.mbid],
+        release_group_mbid: artist.album.rgMbid,
+      };
+    }
+    return meta;
+  }
+
+  // Build listens across 4 circadian windows (using UTC timestamps aligned to UTC-5 local time)
+  // Morning (09:00 local = 14:00 UTC): Shoegaze (Slowdive + MBV, including a full-album run of Souvlaki)
+  const baseDayStart = cfgOpts.allRecent
+    ? nowSec - 7200
+    : Math.floor(nowSec / day) * day - 10 * day;
+
+  // 1. Full-album run of Slowdive - Souvlaki (5 consecutive distinct tracks)
+  for (let i = 0; i < ARTISTS[0].tracks.length; i++) {
+    const trk = ARTISTS[0].tracks[i];
+    listens.push({
+      listened_at: cfgOpts.allRecent ? baseDayStart + i * 240 : baseDayStart + 14 * 3600 + i * 240,
+      track_metadata: makeMeta(ARTISTS[0], trk),
+    });
+  }
+
+  // Repeat sessions across the last 25 days to produce rich co-occurrence PPMI & circadian profiles
+  const pairConfigs = [
+    { a: ARTISTS[0], b: ARTISTS[1], utcHour: 14 }, // 09:00 local (morning)
+    { a: ARTISTS[2], b: ARTISTS[3], utcHour: 20 }, // 15:00 local (afternoon)
+    { a: ARTISTS[4], b: ARTISTS[5], utcHour: 1 },  // 20:00 local (evening)
+    { a: ARTISTS[6], b: ARTISTS[7], utcHour: 7 },  // 02:00 local (late_night)
+  ];
+
+  for (let d = 1; d <= 5; d++) {
+    for (let p = 0; p < pairConfigs.length; p++) {
+      const cfg = pairConfigs[p];
+      const sessionStart = cfgOpts.allRecent
+        ? nowSec - 3600 - (d * 10 + p) * 60
+        : Math.floor(nowSec / day) * day - d * 3 * day + cfg.utcHour * 3600;
+      const trkA = cfg.a.tracks[d % cfg.a.tracks.length];
+      const trkB = cfg.b.tracks[d % cfg.b.tracks.length];
+      listens.push({
+        listened_at: sessionStart,
+        track_metadata: makeMeta(cfg.a, trkA),
+      });
+      listens.push({
+        listened_at: sessionStart + 300,
+        track_metadata: makeMeta(cfg.b, trkB),
+      });
+    }
+  }
+
+  // Sort descending by listened_at (exact ListenBrainz API convention)
+  listens.sort((a, b) => b.listened_at - a.listened_at);
+  return listens;
+}
+
+function createMockNetworkHandler(options) {
+  const opts = options || {};
+  const nowSec = opts.nowSec || Math.floor(Date.UTC(2026, 11, 24, 15, 0, 0) / 1000);
+  const listens = opts.emptyListens
+    ? []
+    : buildSyntheticListens(nowSec, { noMbids: opts.noMbids, allRecent: opts.allRecent });
+
+  const artistByMbid = new Map();
+  const albumByRgMbid = new Map();
+  const trackByDzId = new Map();
+  const albumByDzId = new Map();
+  const artistByDzId = new Map();
+
+  for (const a of ALL_CATALOG_ARTISTS) {
+    artistByMbid.set(a.mbid, a);
+    albumByRgMbid.set(a.album.rgMbid, a);
+    albumByDzId.set(String(a.album.dzId), a);
+    artistByDzId.set(String(a.dzId), a);
+    for (const t of a.tracks) {
+      trackByDzId.set(String(t.id), { artist: a, track: t });
+    }
+  }
+
+  function dzTrackJson(a, t, pos) {
+    const cover = `https://cdn-images.dzcdn.net/images/cover/${a.album.dzId}/1000x1000.jpg`;
+    return {
+      id: t.id,
+      title: t.title,
+      title_short: t.title,
+      duration: t.dur,
+      isrc: t.isrc,
+      track_position: pos || 1,
+      disk_number: 1,
+      rank: 500000,
+      explicit_lyrics: false,
+      preview: `https://cdns-preview.dzcdn.net/stream/${t.id}.mp3`,
+      link: `https://www.deezer.com/track/${t.id}`,
+      artist: { id: a.dzId, name: a.name },
+      album: {
+        id: a.album.dzId,
+        title: a.album.title,
+        release_date: a.album.year,
+        cover_xl: cover,
+        cover_big: cover,
+        cover_medium: cover,
+      },
+    };
+  }
+
+  function dzAlbumJson(a) {
+    const cover = `https://cdn-images.dzcdn.net/images/cover/${a.album.dzId}/1000x1000.jpg`;
+    return {
+      id: a.album.dzId,
+      title: a.album.title,
+      artist: { id: a.dzId, name: a.name },
+      release_date: a.album.year,
+      nb_tracks: a.tracks.length,
+      duration: a.tracks.reduce((s, t) => s + t.dur, 0),
+      record_type: 'album',
+      genres: { data: [{ name: a.album.genre }] },
+      label: 'Mock Records',
+      cover_xl: cover,
+      cover_big: cover,
+      cover_medium: cover,
+      tracks: { data: a.tracks.map((t, i) => dzTrackJson(a, t, i + 1)) },
+    };
+  }
+
+  return function handleHttp(url) {
+    const u = new URL(url);
+    const host = u.hostname;
+    const pathname = u.pathname;
+
+    // 1. ListenBrainz API
+    if (host === 'api.listenbrainz.org') {
+      if (pathname.includes('/listen-count')) {
+        if (pathname.includes('/unknown_user/')) {
+          return { status: 404, body: '{"error":"User not found"}' };
+        }
+        return {
+          status: 200,
+          body: JSON.stringify({ payload: { count: listens.length } }),
+        };
+      }
+      if (pathname.endsWith('/listens')) {
+        const count = Number(u.searchParams.get('count') || 100);
+        const maxTs = u.searchParams.get('max_ts') ? Number(u.searchParams.get('max_ts')) : Infinity;
+        const slice = listens.filter((l) => l.listened_at < maxTs).slice(0, count);
+        return {
+          status: 200,
+          body: JSON.stringify({ payload: { count: slice.length, listens: slice } }),
+        };
+      }
+      if (pathname.includes('/stats/user/') && pathname.endsWith('/artists')) {
+        if (opts.stats204 || opts.emptyListens) return { status: 204, body: '' };
+        return {
+          status: 200,
+          body: JSON.stringify({
+            payload: {
+              artists: ARTISTS.map((a, idx) => ({
+                artist_name: a.name,
+                artist_mbids: [a.mbid],
+                listen_count: 50 - idx * 4,
+              })),
+            },
+          }),
+        };
+      }
+      if (pathname.includes('/stats/user/') && pathname.endsWith('/release-groups')) {
+        if (opts.stats204 || opts.emptyListens) return { status: 204, body: '' };
+        return {
+          status: 200,
+          body: JSON.stringify({
+            payload: {
+              release_groups: ARTISTS.map((a, idx) => ({
+                release_group_name: a.album.title,
+                release_group_mbid: a.album.rgMbid,
+                artist_name: a.name,
+                artist_mbids: [a.mbid],
+                listen_count: 30 - idx * 2,
+              })),
+            },
+          }),
+        };
+      }
+      if (pathname.includes('/cf/recommendation/user/')) {
+        if (opts.cf204 || opts.emptyListens) return { status: 204, body: '' };
+        const recs = [];
+        for (let i = 0; i < DISCOVERY_ARTISTS.length; i++) {
+          const da = DISCOVERY_ARTISTS[i];
+          for (let j = 0; j < da.tracks.length; j++) {
+            const trk = da.tracks[j];
+            recs.push({
+              recording_mbid: `40000001-0000-4000-8000-${String(trk.id).padStart(12, '0')}`,
+              recording_name: trk.title,
+              artist_name: da.name,
+              artist_mbids: [da.mbid],
+              release_name: da.album.title,
+              release_group_mbid: da.album.rgMbid,
+              score: 0.95 - i * 0.08 - j * 0.02,
+            });
+          }
+        }
+        return { status: 200, body: JSON.stringify({ payload: { mbids: recs } }) };
+      }
+    }
+
+    // 2. ListenBrainz Labs
+    if (host === 'labs.api.listenbrainz.org') {
+      if (opts.labsOutage) {
+        return { status: 503, body: 'Service Unavailable' };
+      }
+      const seeds = u.searchParams.getAll('artist_mbids');
+      const rows = [];
+      for (const da of ALL_CATALOG_ARTISTS) {
+        if (da.simTo && (seeds.length === 0 || seeds.includes(da.simTo))) {
+          rows.push({
+            artist_mbid: da.mbid,
+            name: da.name,
+            score: 85,
+            reference_mbid: da.simTo,
+          });
+        }
+      }
+      return { status: 200, body: JSON.stringify(rows) };
+    }
+
+    // 3. MusicBrainz
+    if (host === 'musicbrainz.org') {
+      if (opts.mbOutage) {
+        return { status: 503, body: 'MusicBrainz Unavailable' };
+      }
+      if (pathname === '/ws/2/artist') {
+        const q = (u.searchParams.get('query') || '').toLowerCase();
+        const matches = ALL_CATALOG_ARTISTS.filter((a) => q.includes(a.name.toLowerCase()));
+        return {
+          status: 200,
+          body: JSON.stringify({
+            artists: matches.map((a) => ({
+              id: a.mbid,
+              name: a.name,
+              score: 100,
+              'life-span': { begin: String(a.year) },
+              genres: a.tags.map((t, i) => ({ name: t, count: 20 - i * 3 })),
+              tags: [],
+            })),
+          }),
+        };
+      }
+      const artistMatch = pathname.match(/^\/ws\/2\/artist\/([^/]+)$/);
+      if (artistMatch) {
+        const a = artistByMbid.get(artistMatch[1].toLowerCase());
+        if (!a) return { status: 404, body: '{}' };
+        return {
+          status: 200,
+          body: JSON.stringify({
+            id: a.mbid,
+            name: a.name,
+            'life-span': { begin: String(a.year) },
+            genres: a.tags.map((t, i) => ({ name: t, count: 20 - i * 3 })),
+            tags: [],
+          }),
+        };
+      }
+      const rgMatch = pathname.match(/^\/ws\/2\/release-group\/([^/]+)$/);
+      if (rgMatch) {
+        const a = albumByRgMbid.get(rgMatch[1].toLowerCase());
+        if (!a) return { status: 404, body: '{}' };
+        return {
+          status: 200,
+          body: JSON.stringify({
+            id: a.album.rgMbid,
+            title: a.album.title,
+            'primary-type': 'Album',
+            'first-release-date': a.album.year,
+            'artist-credit': [{ name: a.name, artist: { id: a.mbid, name: a.name } }],
+            genres: a.tags.map((t, i) => ({ name: t, count: 15 - i * 2 })),
+          }),
+        };
+      }
+      return { status: 404, body: '{}' };
+    }
+
+    // 4. Deezer API
+    if (host === 'api.deezer.com') {
+      const trackMatch = pathname.match(/^\/track\/(\d+)$/);
+      if (trackMatch) {
+        const entry = trackByDzId.get(trackMatch[1]);
+        if (!entry) return { status: 200, body: JSON.stringify({ error: { type: 'DataException', code: 800, message: 'no data' } }) };
+        return { status: 200, body: JSON.stringify(dzTrackJson(entry.artist, entry.track, 1)) };
+      }
+      const albumMatch = pathname.match(/^\/album\/(\d+)$/);
+      if (albumMatch) {
+        const a = albumByDzId.get(albumMatch[1]);
+        if (!a) return { status: 200, body: JSON.stringify({ error: { type: 'DataException', code: 800, message: 'no data' } }) };
+        return { status: 200, body: JSON.stringify(dzAlbumJson(a)) };
+      }
+      const albumTracksMatch = pathname.match(/^\/album\/(\d+)\/tracks$/);
+      if (albumTracksMatch) {
+        const a = albumByDzId.get(albumTracksMatch[1]);
+        if (!a) return { status: 200, body: JSON.stringify({ data: [], total: 0 }) };
+        return {
+          status: 200,
+          body: JSON.stringify({
+            total: a.tracks.length,
+            data: a.tracks.map((t, i) => dzTrackJson(a, t, i + 1)),
+          }),
+        };
+      }
+      const artistTopMatch = pathname.match(/^\/artist\/(\d+)\/top$/);
+      if (artistTopMatch) {
+        const a = artistByDzId.get(artistTopMatch[1]);
+        if (!a) return { status: 200, body: JSON.stringify({ data: [] }) };
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: a.tracks.map((t, i) => dzTrackJson(a, t, i + 1)),
+          }),
+        };
+      }
+      const artistAlbumsMatch = pathname.match(/^\/artist\/(\d+)\/albums$/);
+      if (artistAlbumsMatch) {
+        const a = artistByDzId.get(artistAlbumsMatch[1]);
+        if (!a) return { status: 200, body: JSON.stringify({ data: [] }) };
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: [dzAlbumJson(a)],
+          }),
+        };
+      }
+      if (pathname === '/search/artist') {
+        const q = (u.searchParams.get('q') || '').toLowerCase();
+        const matches = ALL_CATALOG_ARTISTS.filter((a) => a.name.toLowerCase().includes(q) || q.includes(a.name.toLowerCase()));
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: matches.map((a) => ({ id: a.dzId, name: a.name, nb_fan: 100000, nb_album: 5 })),
+          }),
+        };
+      }
+      if (pathname === '/search/album') {
+        const q = (u.searchParams.get('q') || '').toLowerCase();
+        const matches = ALL_CATALOG_ARTISTS.filter(
+          (a) => q.includes(a.album.title.toLowerCase()) || q.includes(a.name.toLowerCase())
+        );
+        return {
+          status: 200,
+          body: JSON.stringify({ data: matches.map((a) => dzAlbumJson(a)) }),
+        };
+      }
+      if (pathname === '/search/track') {
+        const q = (u.searchParams.get('q') || '').toLowerCase();
+        const rows = [];
+        for (const a of ALL_CATALOG_ARTISTS) {
+          for (let i = 0; i < a.tracks.length; i++) {
+            const t = a.tracks[i];
+            if (q.includes(t.title.toLowerCase()) || q.includes(a.name.toLowerCase())) {
+              rows.push(dzTrackJson(a, t, i + 1));
+            }
+          }
+        }
+        return { status: 200, body: JSON.stringify({ total: rows.length, data: rows.slice(0, 10) }) };
+      }
+    }
+
+    return { status: 404, body: '' };
+  };
+}
+
+// ============================================================================
+// Mornye QuickJS Host Runtime Simulator inside Clean node:vm Sandbox
+// ============================================================================
+
+function createMornyeSandbox(options) {
+  const opts = options || {};
+  const store = new Map();
+  const httpLog = [];
+  const logs = [];
+  const sleeps = [];
+
+  // Mutable clock so tests can simulate morning/afternoon/evening/late_night & TTL expiry
+  const clock = {
+    hour: opts.hour !== undefined ? opts.hour : 9,
+    offsetMinutes: opts.offsetMinutes !== undefined ? opts.offsetMinutes : 300, // UTC-5 (Colombia)
+    nowMs: opts.nowMs !== undefined ? opts.nowMs : Date.UTC(2026, 11, 24, 14, 0, 0),
+  };
+
+  const networkHandler = createMockNetworkHandler({
+    nowSec: Math.floor(clock.nowMs / 1000),
+    emptyListens: Boolean(opts.emptyListens),
+    stats204: Boolean(opts.stats204),
+    cf204: Boolean(opts.cf204),
+    mbOutage: Boolean(opts.mbOutage),
+    labsOutage: Boolean(opts.labsOutage),
+    noMbids: Boolean(opts.noMbids),
+    allRecent: Boolean(opts.allRecent),
+  });
+
+  // Custom Date inside VM so TTL checks respect simulated clock.nowMs
+  const RealDate = Date;
+  class MockDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) {
+        super(clock.nowMs);
+      } else {
+        super(...args);
+      }
+    }
+    static now() {
+      return clock.nowMs;
+    }
+  }
+
+  let registeredExtension = null;
+
+  const sandboxGlobals = {
+    Date: MockDate,
+    URL,
+    URLSearchParams,
+    console,
+    registerExtension(ext) {
+      registeredExtension = ext;
+      sandboxGlobals.extension = ext;
+    },
+    http: {
+      get(url, headers) {
+        httpLog.push({ method: 'GET', url, headers: Object.assign({}, headers || {}) });
+        const res = networkHandler(url, headers || {});
+        const status = res.status || 0;
+        return {
+          status,
+          statusCode: status,
+          ok: status >= 200 && status < 300,
+          url,
+          headers: res.headers || {},
+          body: typeof res.body === 'string' ? res.body : JSON.stringify(res.body || ''),
+        };
+      },
+    },
+    fetch(url, init) {
+      const res = sandboxGlobals.http.get(url, init && init.headers);
+      return {
+        ok: res.ok,
+        status: res.status,
+        statusText: res.ok ? 'OK' : 'Error',
+        url: res.url,
+        headers: res.headers,
+        text: () => res.body,
+        json: () => {
+          try {
+            return JSON.parse(res.body);
+          } catch (_) {
+            return undefined;
+          }
+        },
+      };
+    },
+    storage: {
+      get(key, fallback) {
+        if (!store.has(key)) return fallback;
+        // Deep clone via JSON just like Mornye storage.json
+        return JSON.parse(store.get(key));
+      },
+      set(key, value) {
+        store.set(key, JSON.stringify(value));
+        return true;
+      },
+      remove(key) {
+        return store.delete(key);
+      },
+    },
+    gobackend: {
+      getLocalTime() {
+        return {
+          year: 2026,
+          month: 12,
+          day: 24,
+          hour: clock.hour,
+          minute: 15,
+          second: 0,
+          weekday: 4,
+          offsetMinutes: clock.offsetMinutes,
+          timezone: 'America/Bogota',
+          timestamp: Math.floor(clock.nowMs / 1000),
+        };
+      },
+    },
+    matching: {
+      compareStrings(a, b) {
+        const na = String(a || '').trim().toLowerCase();
+        const nb = String(b || '').trim().toLowerCase();
+        return na === nb ? 1.0 : 0.5;
+      },
+      compareDuration(ms1, ms2, tol = 3000) {
+        return Math.abs(Number(ms1) - Number(ms2)) <= tol;
+      },
+      normalizeString(s) {
+        return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      },
+    },
+    log: {
+      debug: (...a) => logs.push({ level: 'debug', args: a }),
+      info: (...a) => logs.push({ level: 'info', args: a }),
+      warn: (...a) => logs.push({ level: 'warn', args: a }),
+      error: (...a) => logs.push({ level: 'error', args: a }),
+    },
+    utils: {
+      sleep(ms) {
+        sleeps.push(ms);
+        return true;
+      },
+    },
+  };
+
+  sandboxGlobals.globalThis = sandboxGlobals;
+
+  function loadDistBundle() {
+    const code = fs.readFileSync(DIST_INDEX_PATH, 'utf8');
+    const context = vm.createContext(sandboxGlobals);
+    // Clean QuickJS-like sandbox: NO require, NO module, NO exports, NO process!
+    vm.runInContext(code, context, { filename: 'dist/index.js' });
+    assert.ok(registeredExtension, 'dist/index.js must call registerExtension()');
+    return registeredExtension;
+  }
+
+  function loadSrcEntry() {
+    const context = vm.createContext(sandboxGlobals);
+    const modCache = new Map();
+
+    function loadCjsModule(absPath) {
+      if (modCache.has(absPath)) {
+        return modCache.get(absPath).exports;
+      }
+      const mod = { exports: {} };
+      modCache.set(absPath, mod);
+
+      const src = fs.readFileSync(absPath, 'utf8');
+      const wrapped = `(function (exports, require, module, __filename, __dirname) {\n${src}\n})`;
+      const fn = vm.runInContext(wrapped, context, { filename: absPath });
+
+      function localRequire(spec) {
+        assert.ok(spec.startsWith('./') || spec.startsWith('../'), `Disallowed non-relative require: ${spec}`);
+        const base = path.resolve(path.dirname(absPath), spec);
+        const resolved = fs.existsSync(base) && fs.statSync(base).isFile() ? base : `${base}.js`;
+        return loadCjsModule(resolved);
+      }
+
+      fn(mod.exports, localRequire, mod, absPath, path.dirname(absPath));
+      return mod.exports;
+    }
+
+    loadCjsModule(SRC_INDEX_PATH);
+    assert.ok(registeredExtension, 'src/index.js must call registerExtension()');
+    return registeredExtension;
+  }
+
+  return {
+    loadDistBundle,
+    loadSrcEntry,
+    clock,
+    store,
+    httpLog,
+    logs,
+    sleeps,
+  };
+}
+
+function assertNotPromise(val, label) {
+  assert.equal(
+    Boolean(val && (typeof val === 'object' || typeof val === 'function') && typeof val.then === 'function'),
+    false,
+    `${label} MUST be strictly synchronous and never return a Promise`
+  );
+}
+
+function assertMornyeTrackSchema(track, label) {
+  assert.ok(track && typeof track === 'object', `${label}: track must be an object`);
+  assert.equal(typeof track.id, 'string', `${label}: id must be string`);
+  assert.ok(track.id.length > 0, `${label}: id must be non-empty`);
+  assert.equal(typeof track.name, 'string', `${label}: name must be string`);
+  assert.ok(track.name.length > 0, `${label}: name must be non-empty`);
+  assert.equal(typeof track.artists, 'string', `${label}: artists MUST be string, NOT array`);
+  assert.equal(Array.isArray(track.artists), false, `${label}: artists MUST NOT be array`);
+  assert.ok(track.artists.length > 0, `${label}: artists must be non-empty`);
+  assert.equal(typeof track.album_name, 'string', `${label}: album_name must be present as string`);
+  assert.equal(Number.isInteger(track.duration_ms), true, `${label}: duration_ms must be integer`);
+  assert.ok(track.duration_ms >= 0, `${label}: duration_ms must be >= 0`);
+  assert.equal(typeof track.isrc, 'string', `${label}: isrc must be string`);
+  assert.equal(typeof track.cover_url, 'string', `${label}: cover_url must be string`);
+}
+
+// ============================================================================
+// 1. manifest.json Schema Validation (per #5 Mornye manifest.rs)
+// ============================================================================
+
+test('manifest.json conforms strictly to Mornye manifest.rs contract', () => {
+  const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+
+  assert.equal(manifest.name, 'mornye-ml-mixes');
+  assert.match(manifest.name, /^[a-z0-9][a-z0-9._-]{0,127}$/);
+  assert.match(manifest.version, /^\d+\.\d+\.\d+/);
+  assert.equal(typeof manifest.description, 'string');
+  assert.ok(manifest.description.trim().length > 0);
+  assert.equal(manifest.icon, 'icon.png');
+  assert.equal(manifest.minAppVersion, '5.3.0');
+  assert.deepEqual(manifest.type, ['metadata_provider']);
+
+  // Permissions
+  assert.equal(manifest.permissions.storage, true);
+  assert.deepEqual(
+    manifest.permissions.network.slice().sort(),
+    [
+      'api.deezer.com',
+      'api.listenbrainz.org',
+      'coverartarchive.org',
+      'labs.api.listenbrainz.org',
+      'musicbrainz.org',
+    ]
+  );
+
+  // Capabilities
+  assert.equal(manifest.capabilities.homeFeed, true);
+  assert.equal(manifest.capabilities.relatedTracks, true);
+  assert.equal(Number.isInteger(manifest.capabilities.actionTimeoutSeconds), true);
+  assert.ok(
+    manifest.capabilities.actionTimeoutSeconds >= 1 && manifest.capabilities.actionTimeoutSeconds <= 120,
+    'actionTimeoutSeconds must be an integer in 1..=120'
+  );
+  assert.ok(
+    manifest.capabilities.networkTimeoutSeconds >= 5 && manifest.capabilities.networkTimeoutSeconds <= 300
+  );
+
+  // All 5 settings + 3 button actions
+  const byKey = new Map(manifest.settings.map((s) => [s.key, s]));
+  assert.equal(manifest.settings.length, 8);
+
+  const userSetting = byKey.get('listenbrainz_username');
+  assert.equal(userSetting.type, 'string');
+  assert.equal(userSetting.required, true);
+  assert.equal(userSetting.default, undefined, 'Must not hardcode a default username');
+
+  assert.deepEqual(byKey.get('history_limit').options, ['200', '500', '1000']);
+  assert.equal(byKey.get('history_limit').default, '500');
+  assert.deepEqual(byKey.get('num_clusters').options, ['3', '4', '5']);
+  assert.equal(byKey.get('num_clusters').default, '4');
+  assert.deepEqual(byKey.get('exploration_weight').options, ['0.2', '0.4', '0.6', '0.8']);
+  assert.equal(byKey.get('exploration_weight').default, '0.4');
+  assert.deepEqual(byKey.get('cache_ttl_hours').options, ['6', '12', '24', '48']);
+  assert.equal(byKey.get('cache_ttl_hours').default, '12');
+
+  assert.equal(byKey.get('test_connection').type, 'button');
+  assert.equal(byKey.get('test_connection').action, 'testConnection');
+  assert.equal(byKey.get('retrain_model').type, 'button');
+  assert.equal(byKey.get('retrain_model').action, 'retrainModel');
+  assert.equal(byKey.get('clear_cache').type, 'button');
+  assert.equal(byKey.get('clear_cache').action, 'clearCache');
+});
+
+// ============================================================================
+// 2. Full End-to-End Mornye QuickJS Runtime Tests (BOTH src/index.js & dist/index.js)
+// ============================================================================
+
+for (const target of ['src/index.js', 'dist/index.js']) {
+  test(`[${target}] end-to-end Mornye QuickJS runtime: lifecycle, home feed, caching, circadian slots, playlist/album/track, related tracks`, () => {
+    const sb = createMornyeSandbox({ hour: 9, offsetMinutes: 300 });
+    const ext = target === 'dist/index.js' ? sb.loadDistBundle() : sb.loadSrcEntry();
+
+    // Missing initialize() fallback (#5 gotcha): must NOT crash when settings are empty
+    const uninitConn = ext.testConnection();
+    assertNotPromise(uninitConn, 'testConnection() uninitialized');
+    assert.equal(uninitConn.success, false);
+    assert.equal(typeof uninitConn.error, 'string');
+
+    const uninitFeed = ext.getHomeFeed();
+    assertNotPromise(uninitFeed, 'getHomeFeed() uninitialized');
+    assert.equal(uninitFeed.success, false);
+    assert.equal(typeof uninitFeed.error, 'string');
+
+    // Initialize with ItsZekken
+    const initRet = ext.initialize({
+      listenbrainz_username: TEST_USER,
+      history_limit: '500',
+      num_clusters: '4',
+      exploration_weight: '0.4',
+      cache_ttl_hours: '12',
+    });
+    assertNotPromise(initRet, 'initialize()');
+
+    // testConnection()
+    const conn = ext.testConnection();
+    assertNotPromise(conn, 'testConnection()');
+    assert.equal(conn.success, true);
+    assert.equal(typeof conn.message, 'string');
+    assert.ok(conn.message.includes(TEST_USER));
+
+    // First getHomeFeed() (morning, 9h -> "Buenos días")
+    const feedMorning = ext.getHomeFeed();
+    assertNotPromise(feedMorning, 'getHomeFeed() morning');
+    assert.equal(feedMorning.success, true);
+    assert.equal(feedMorning.greeting, 'Buenos días');
+    assert.equal(feedMorning.sections.length, 4, 'Home feed must return all 4 required sections');
+
+    const [secNow, secClusters, secWeek, secDiscovery] = feedMorning.sections;
+    assert.equal(secNow.title, 'Mix para este momento');
+    assert.equal(secNow.items.length, 1);
+    assert.equal(secNow.items[0].type, 'playlist');
+    assert.equal(secNow.items[0].artists, 'Mornye ML Mixes');
+
+    assert.equal(secClusters.title, 'Tus Mixes por Clúster');
+    assert.ok(secClusters.items.length >= 3 && secClusters.items.length <= 5, `Expected 3-5 cluster mixes, got ${secClusters.items.length}`);
+    for (const item of secClusters.items) {
+      assert.equal(item.type, 'playlist');
+      assert.equal(typeof item.artists, 'string');
+      assert.ok(item.description.includes('%'), `Cluster description must include discovery %, got: ${item.description}`);
+      assert.ok(item.description.includes('·'), `Cluster description must include tag separator, got: ${item.description}`);
+    }
+
+    assert.equal(secWeek.title, 'Álbumes recomendados para tu semana');
+    assert.ok(secWeek.items.length >= 1);
+    assert.equal(secWeek.items[0].type, 'album');
+    assert.equal(typeof secWeek.items[0].artists, 'string');
+
+    assert.equal(secDiscovery.title, 'Descubrimiento profundo de álbumes');
+    assert.ok(secDiscovery.items.length >= 1);
+    assert.equal(secDiscovery.items[0].type, 'album');
+    assert.equal(typeof secDiscovery.items[0].artists, 'string');
+
+    // Second getHomeFeed() MUST be an instant cache hit with ZERO new HTTP requests,
+    // even as local time shifts across afternoon, evening, and late night!
+    const callsAfterTrain = sb.httpLog.length;
+
+    sb.clock.hour = 15;
+    const feedAfternoon = ext.getHomeFeed();
+    assertNotPromise(feedAfternoon, 'getHomeFeed() afternoon');
+    assert.equal(feedAfternoon.success, true);
+    assert.equal(feedAfternoon.greeting, 'Buenas tardes');
+    assert.equal(sb.httpLog.length, callsAfterTrain, 'Afternoon cached getHomeFeed() must make 0 HTTP calls');
+
+    sb.clock.hour = 20;
+    const feedEvening = ext.getHomeFeed();
+    assert.equal(feedEvening.greeting, 'Buenas noches');
+    assert.equal(sb.httpLog.length, callsAfterTrain, 'Evening cached getHomeFeed() must make 0 HTTP calls');
+
+    sb.clock.hour = 2;
+    const feedLateNight = ext.getHomeFeed();
+    assert.equal(feedLateNight.greeting, 'Madrugada musical');
+    assert.equal(sb.httpLog.length, callsAfterTrain, 'Late night cached getHomeFeed() must make 0 HTTP calls');
+    assert.notEqual(
+      feedMorning.sections[0].items[0].id,
+      feedLateNight.sections[0].items[0].id,
+      'Circadian mix ID should adapt dynamically to current time slot'
+    );
+
+    // getPlaylist(id)
+    const clusterMixId = secClusters.items[0].id;
+    const playlist = ext.getPlaylist(clusterMixId);
+    assertNotPromise(playlist, 'getPlaylist()');
+    assert.ok(playlist && typeof playlist === 'object');
+    assert.equal(playlist.id, clusterMixId);
+    assert.equal(playlist.artists, 'Mornye ML Mixes');
+    assert.ok(Array.isArray(playlist.tracks) && playlist.tracks.length > 0);
+    assert.equal(playlist.total_tracks, playlist.tracks.length);
+    for (const trk of playlist.tracks) {
+      assertMornyeTrackSchema(trk, `${target} getPlaylist track`);
+    }
+    assert.ok(
+      playlist.tracks.some((t) => t.isrc && t.isrc.length > 0),
+      'Enriched playlist tracks should include ISRCs'
+    );
+
+    // getAlbum(id) -> non-empty verified tracklist
+    const albumId = secWeek.items[0].id;
+    const album = ext.getAlbum(albumId);
+    assertNotPromise(album, 'getAlbum()');
+    assert.ok(album && typeof album === 'object');
+    assert.equal(typeof album.artists, 'string');
+    assert.ok(Array.isArray(album.tracks) && album.tracks.length > 0, 'getAlbum() must return non-empty verified tracklist');
+    for (const trk of album.tracks) {
+      assertMornyeTrackSchema(trk, `${target} getAlbum track`);
+    }
+
+    // getTrack(id)
+    const sampleTrack = album.tracks[0];
+    const resolvedTrack = ext.getTrack(sampleTrack.id);
+    assertNotPromise(resolvedTrack, 'getTrack()');
+    assertMornyeTrackSchema(resolvedTrack, `${target} getTrack`);
+    assert.equal(resolvedTrack.name, sampleTrack.name);
+    assert.equal(ext.getTrack('track:dz:999999999'), null);
+
+    // getRelatedTracks(seeds, options) with BOTH array seeds AND single track defensively
+    const seed1 = {
+      id: 'track:dz:10021',
+      deezer_id: '10021',
+      name: '15 Step',
+      artists: 'Radiohead',
+      album_name: 'In Rainbows',
+      isrc: 'GBAYE0700301',
+      duration_ms: 237000,
+    };
+    const seed2 = {
+      id: 'track:dz:10001',
+      deezer_id: '10001',
+      name: 'Alison',
+      artists: 'Slowdive',
+      album_name: 'Souvlaki',
+      isrc: 'GBBBN9300101',
+      duration_ms: 231000,
+    };
+
+    const relatedArr = ext.getRelatedTracks([seed1, seed2], { limit: 8 });
+    assertNotPromise(relatedArr, 'getRelatedTracks(array)');
+    assert.ok(Array.isArray(relatedArr) && relatedArr.length > 0 && relatedArr.length <= 8);
+    for (const rt of relatedArr) {
+      assertMornyeTrackSchema(rt, `${target} getRelatedTracks(array)`);
+      assert.notEqual(rt.id, seed1.id, 'Must exclude seed1');
+      assert.notEqual(rt.id, seed2.id, 'Must exclude seed2');
+      assert.notEqual(rt.isrc, seed1.isrc, 'Must exclude seed1 by ISRC');
+      assert.notEqual(rt.isrc, seed2.isrc, 'Must exclude seed2 by ISRC');
+    }
+
+    const relatedSingle = ext.getRelatedTracks(seed1, { limit: 5 });
+    assertNotPromise(relatedSingle, 'getRelatedTracks(single)');
+    assert.ok(Array.isArray(relatedSingle) && relatedSingle.length > 0 && relatedSingle.length <= 5);
+    assert.equal(relatedSingle.some((t) => t.id === seed1.id), false, 'Single seed must be excluded');
+
+    // TTL expiration triggers fresh retrain
+    const callsBeforeExpiry = sb.httpLog.length;
+    sb.clock.nowMs += 13 * 3600 * 1000; // advance 13h > cache_ttl_hours (12h)
+    const feedExpired = ext.getHomeFeed();
+    assert.equal(feedExpired.success, true);
+    assert.ok(sb.httpLog.length > callsBeforeExpiry, 'Expired cache TTL must trigger fresh retrain');
+
+    // Verify all manifest button actions exist on registered extension
+    const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+    for (const s of manifest.settings) {
+      if (s.type === 'button') {
+        assert.equal(typeof ext[s.action], 'function', `Button action ${s.action} must be a function on extension`);
+      }
+    }
+
+    // searchTracks(query, limit)
+    const searchRes = ext.searchTracks('Radiohead', 5);
+    assertNotPromise(searchRes, 'searchTracks()');
+    assert.ok(searchRes && Array.isArray(searchRes.tracks) && searchRes.tracks.length > 0);
+    assert.equal(typeof searchRes.total, 'number');
+    for (const trk of searchRes.tracks) {
+      assertMornyeTrackSchema(trk, `${target} searchTracks`);
+    }
+
+    // retrainModel() and clearCache()
+    const retrain = ext.retrainModel();
+    assertNotPromise(retrain, 'retrainModel()');
+    assert.equal(retrain.success, true);
+    assert.equal(typeof retrain.message, 'string');
+
+    const cleared = ext.clearCache();
+    assertNotPromise(cleared, 'clearCache()');
+    assert.equal(cleared.success, true);
+    assert.equal(typeof cleared.message, 'string');
+    assert.equal(sb.store.size, 0, 'clearCache() must remove all cached entries and model from storage');
+
+    // cleanup() must not throw or return Promise
+    assertNotPromise(ext.cleanup(), 'cleanup()');
+  });
+}
+
+// ============================================================================
+// 3. Edge Cases: 0 Listens, CF 204 Fallback, MB/Labs Outage Fallback
+// ============================================================================
+
+test('edge cases: new ListenBrainz user with 0 listens fails gracefully without crashing', () => {
+  const sb = createMornyeSandbox({ emptyListens: true });
+  const ext = sb.loadDistBundle();
+  ext.initialize({ listenbrainz_username: 'FreshUserZero' });
+
+  const conn = ext.testConnection();
+  assertNotPromise(conn, 'testConnection 0 listens');
+  assert.equal(conn.success, false);
+  assert.equal(typeof conn.error, 'string');
+  assert.ok(conn.error.includes('0 escuchas'), `Expected Spanish 0-listen message, got: ${conn.error}`);
+
+  const feed = ext.getHomeFeed();
+  assertNotPromise(feed, 'getHomeFeed 0 listens');
+  assert.equal(feed.success, false);
+  assert.equal(typeof feed.error, 'string');
+});
+
+test('edge cases: CF 204 No Content and MusicBrainz/Labs outage fallbacks still produce valid 4-section home feed', () => {
+  // CF 204 fallback
+  const sbCf = createMornyeSandbox({ cf204: true, hour: 15 });
+  const extCf = sbCf.loadDistBundle();
+  extCf.initialize({ listenbrainz_username: TEST_USER, num_clusters: '4' });
+  const feedCf = extCf.getHomeFeed();
+  assertNotPromise(feedCf, 'getHomeFeed cf204');
+  assert.equal(feedCf.success, true);
+  assert.equal(feedCf.sections.length, 4);
+
+  // Full MusicBrainz + ListenBrainz Labs outage + all listens recent/fatigued -> still renders all 4 sections
+  const sbOutage = createMornyeSandbox({
+    mbOutage: true,
+    labsOutage: true,
+    cf204: true,
+    allRecent: true,
+    hour: 20,
+  });
+  const extOutage = sbOutage.loadDistBundle();
+  extOutage.initialize({ listenbrainz_username: TEST_USER, num_clusters: '3' });
+  const feedOutage = extOutage.getHomeFeed();
+  assertNotPromise(feedOutage, 'getHomeFeed MB/Labs outage');
+  assert.equal(feedOutage.success, true);
+  assert.equal(feedOutage.sections.length, 4, 'All 4 sections (including deep discovery fallback) must render during MB/Labs outage');
+  assert.equal(feedOutage.sections[3].title, 'Descubrimiento profundo de álbumes');
+  assert.ok(feedOutage.sections[3].items.length >= 1);
+});
+
+test('regression (#17): no-MBID listens resolve MBIDs via MusicBrainz and trigger ListenBrainz Labs discovery', () => {
+  const sb = createMornyeSandbox({ noMbids: true, stats204: true, cf204: true, hour: 10 });
+  const ext = sb.loadDistBundle();
+  ext.initialize({ listenbrainz_username: TEST_USER, num_clusters: '4' });
+
+  const feed = ext.getHomeFeed();
+  assertNotPromise(feed, 'getHomeFeed noMbids');
+  assert.equal(feed.success, true);
+  assert.equal(feed.sections.length, 4);
+
+  const labsCalls = sb.httpLog.filter((r) => r.url.includes('labs.api.listenbrainz.org/similar-artists/json'));
+  assert.ok(labsCalls.length >= 1, 'ListenBrainz Labs similar-artists must be invoked using MB-resolved artist MBIDs');
+});
+
+test('regression (#17): getRelatedTracks handles unseen seed artists outside user history (cold start and cached model)', () => {
+  const unseenSeed = {
+    id: 'ext:queen:bohemian',
+    name: 'Bohemian Rhapsody',
+    artists: 'Queen',
+    album_name: 'A Night at the Opera',
+    isrc: 'GBUM71029604',
+    duration_ms: 354000,
+  };
+
+  // 1. Cold start (no trained model in storage)
+  const sbCold = createMornyeSandbox({ hour: 15 });
+  const extCold = sbCold.loadDistBundle();
+  const coldRelated = extCold.getRelatedTracks([unseenSeed], { limit: 6 });
+  assertNotPromise(coldRelated, 'getRelatedTracks unseen cold');
+  assert.ok(coldRelated.length >= 3 && coldRelated.length <= 6, `Expected >=3 tracks via Deezer+Labs on cold start, got ${coldRelated.length}`);
+  assert.equal(coldRelated.some((t) => t.name === 'Bohemian Rhapsody'), false, 'Seed track must be excluded');
+  assert.ok(
+    coldRelated.some((t) => t.artists.includes('David Bowie')),
+    'Should discover similar artist David Bowie via MB+Labs for unseen seed Queen'
+  );
+  for (const rt of coldRelated) {
+    assertMornyeTrackSchema(rt, 'unseen cold getRelatedTracks');
+  }
+
+  // 2. Warm cache (existing user model for ItsZekken must NOT drown out Queen/David Bowie)
+  const sbWarm = createMornyeSandbox({ hour: 15 });
+  const extWarm = sbWarm.loadDistBundle();
+  extWarm.initialize({ listenbrainz_username: TEST_USER, num_clusters: '4' });
+  const feed = extWarm.getHomeFeed();
+  assert.equal(feed.success, true);
+
+  const warmRelated = extWarm.getRelatedTracks(unseenSeed, { limit: 4 });
+  assertNotPromise(warmRelated, 'getRelatedTracks unseen warm');
+  assert.ok(warmRelated.length >= 3 && warmRelated.length <= 4);
+  assert.equal(warmRelated.some((t) => t.isrc === unseenSeed.isrc), false, 'Seed track must be excluded');
+  const relevantCount = warmRelated.filter(
+    (t) => t.artists.includes('Queen') || t.artists.includes('David Bowie')
+  ).length;
+  assert.ok(
+    relevantCount >= 3,
+    `Expected unseen-seed related tracks to prioritize Queen/David Bowie over cached mixes, got ${warmRelated.map((t) => t.artists).join(', ')}`
+  );
+});
+
+// ============================================================================
+// 4. Reproducible .sflx Package & Standalone dist/index.js Verification
+// ============================================================================
+
+test('packaging: dist/mornye-ml-mixes.sflx contains required files and dist/index.js has zero runtime require/import/async/await', () => {
+  assert.ok(fs.existsSync(DIST_INDEX_PATH), 'dist/index.js must exist');
+  assert.ok(fs.existsSync(DIST_SFLX_PATH), 'dist/mornye-ml-mixes.sflx must exist');
+
+  // Parse ZIP entries directly using built-in node:zlib (zero external deps)
+  const zipBuf = fs.readFileSync(DIST_SFLX_PATH);
+  const eocdOffset = zipBuf.length - 22;
+  assert.equal(zipBuf.readUInt32LE(eocdOffset), 0x06054b50, 'Valid ZIP EOCD signature');
+  const entryCount = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+
+  const entries = new Map();
+  let ptr = cdOffset;
+  for (let i = 0; i < entryCount; i++) {
+    assert.equal(zipBuf.readUInt32LE(ptr), 0x02014b50);
+    const method = zipBuf.readUInt16LE(ptr + 10);
+    const modTime = zipBuf.readUInt16LE(ptr + 12);
+    const modDate = zipBuf.readUInt16LE(ptr + 14);
+    const compSize = zipBuf.readUInt32LE(ptr + 20);
+    const uncompSize = zipBuf.readUInt32LE(ptr + 24);
+    const nameLen = zipBuf.readUInt16LE(ptr + 28);
+    const extraLen = zipBuf.readUInt16LE(ptr + 30);
+    const commentLen = zipBuf.readUInt16LE(ptr + 32);
+    const lfhOffset = zipBuf.readUInt32LE(ptr + 42);
+    const name = zipBuf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8');
+
+    assert.equal(method, 8, `${name} must use ZIP_DEFLATED`);
+    assert.equal(modTime, 0x0000, `${name} must have deterministic 2020-01-01 timestamp`);
+    assert.equal(modDate, 0x5021, `${name} must have deterministic 2020-01-01 date`);
+
+    const lfhNameLen = zipBuf.readUInt16LE(lfhOffset + 26);
+    const lfhExtraLen = zipBuf.readUInt16LE(lfhOffset + 28);
+    const dataStart = lfhOffset + 30 + lfhNameLen + lfhExtraLen;
+    const inflated = zlib.inflateRawSync(zipBuf.subarray(dataStart, dataStart + compSize));
+    assert.equal(inflated.length, uncompSize);
+    entries.set(name, inflated);
+
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+
+  assert.deepEqual(
+    Array.from(entries.keys()).sort(),
+    ['LICENSE', 'icon.png', 'index.js', 'manifest.json']
+  );
+
+  // Verify packaged manifest.json & index.js match workspace files
+  const packagedManifest = JSON.parse(entries.get('manifest.json').toString('utf8'));
+  const diskManifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+  assert.deepEqual(packagedManifest, diskManifest);
+
+  const distCode = fs.readFileSync(DIST_INDEX_PATH, 'utf8');
+  assert.equal(entries.get('index.js').toString('utf8'), distCode);
+
+  // Strip comments and string literals to verify zero runtime require/import/async/await
+  const stripped = distCode
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/'(?:\\.|[^'\\])*'/g, "''")
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+
+  assert.equal(/\brequire\s*\(/.test(stripped), false, 'dist/index.js must have zero runtime require() calls');
+  assert.equal(/\bimport\s+/.test(stripped), false, 'dist/index.js must have zero ES import statements');
+  assert.equal(/\bexport\s+/.test(stripped), false, 'dist/index.js must have zero ES export statements');
+  assert.equal(/\basync\s+(?:function|\(|[a-zA-Z_$])/.test(stripped), false, 'dist/index.js must have zero async keywords');
+  assert.equal(/\bawait\s+/.test(stripped), false, 'dist/index.js must have zero await keywords');
+});

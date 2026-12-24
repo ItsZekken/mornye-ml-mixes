@@ -1,0 +1,37 @@
+{
+  "name": "mornye-ml-mixes",
+  "version": "0.1.0",
+  "description": "Embedded Machine Learning personalized mixes and album recommendations for Mornye, powered by ListenBrainz, MusicBrainz, and Deezer.",
+  "license": "MIT",
+  "author": "ItsZekken",
+  "private": false,
+  "keywords": [
+    "mornye",
+    "mornye-extension",
+    "sflx",
+    "machine-learning",
+    "listenbrainz",
+    "musicbrainz",
+    "deezer",
+    "recommendations",
+    "music-mixes"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ItsZekken/mornye-ml-mixes.git"
+  },
+  "homepage": "https://github.com/ItsZekken/mornye-ml-mixes#readme",
+  "bugs": {
+    "url": "https://github.com/ItsZekken/mornye-ml-mixes/issues"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:verify": "node scripts/build.mjs --verify",
+    "test": "node --test tests/*.test.cjs",
+    "verify": "node scripts/build.mjs --verify && node --test tests/*.test.cjs",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
+  }
+}

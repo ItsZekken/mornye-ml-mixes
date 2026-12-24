@@ -1,0 +1,108 @@
+{
+  "name": "mornye-ml-mixes",
+  "displayName": "Mornye ML Mixes",
+  "version": "0.1.0",
+  "description": "Motor de Machine Learning 100% embebido en JavaScript sobre tu historial de ListenBrainz para mixes por clúster, franja horaria, álbumes recomendados y pistas relacionadas.",
+  "homepage": "https://github.com/ItsZekken/mornye-ml-mixes",
+  "icon": "icon.png",
+  "minAppVersion": "5.3.0",
+  "type": [
+    "metadata_provider"
+  ],
+  "permissions": {
+    "network": [
+      "api.listenbrainz.org",
+      "labs.api.listenbrainz.org",
+      "musicbrainz.org",
+      "coverartarchive.org",
+      "api.deezer.com"
+    ],
+    "storage": true
+  },
+  "capabilities": {
+    "homeFeed": true,
+    "relatedTracks": true,
+    "networkTimeoutSeconds": 60,
+    "actionTimeoutSeconds": 120
+  },
+  "settings": [
+    {
+      "key": "listenbrainz_username",
+      "type": "string",
+      "label": "Usuario de ListenBrainz",
+      "description": "Tu nombre de usuario público en ListenBrainz. Se usa para leer tu historial y entrenar el modelo ML local.",
+      "required": true
+    },
+    {
+      "key": "history_limit",
+      "type": "select",
+      "label": "Límite de historial",
+      "description": "Cantidad máxima de escuchas recientes de ListenBrainz utilizadas para entrenar el modelo.",
+      "options": [
+        "200",
+        "500",
+        "1000"
+      ],
+      "default": "500"
+    },
+    {
+      "key": "num_clusters",
+      "type": "select",
+      "label": "Número de clústeres",
+      "description": "Cantidad de mixes de gustos musicales generados mediante Spherical K-Means.",
+      "options": [
+        "3",
+        "4",
+        "5"
+      ],
+      "default": "4"
+    },
+    {
+      "key": "exploration_weight",
+      "type": "select",
+      "label": "Peso de exploración",
+      "description": "Equilibrio entre afinidad con tu historial (0.2) y descubrimiento y diversidad MMR (0.8).",
+      "options": [
+        "0.2",
+        "0.4",
+        "0.6",
+        "0.8"
+      ],
+      "default": "0.4"
+    },
+    {
+      "key": "cache_ttl_hours",
+      "type": "select",
+      "label": "Vigencia de caché (horas)",
+      "description": "Horas durante las cuales el modelo entrenado se reutiliza antes de reentrenarse automáticamente.",
+      "options": [
+        "6",
+        "12",
+        "24",
+        "48"
+      ],
+      "default": "12"
+    },
+    {
+      "key": "test_connection",
+      "type": "button",
+      "label": "Probar conexión",
+      "description": "Comprueba que el usuario de ListenBrainz existe y tiene escuchas públicas disponibles.",
+      "action": "testConnection"
+    },
+    {
+      "key": "retrain_model",
+      "type": "button",
+      "label": "Reentrenar modelo ML",
+      "description": "Fuerza un reentrenamiento completo de clústeres, perfil circadiano, mixes y álbumes recomendados.",
+      "action": "retrainModel"
+    },
+    {
+      "key": "clear_cache",
+      "type": "button",
+      "label": "Limpiar caché",
+      "description": "Elimina el modelo entrenado y todos los metadatos guardados en el almacenamiento local.",
+      "action": "clearCache"
+    }
+  ]
+}
