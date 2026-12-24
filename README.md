@@ -31,7 +31,17 @@ Analiza tu historial público de **ListenBrainz**, lo enriquece con metadatos y 
 - **Mornye `>= 5.3.0`** (PC o Móvil).
 - Una cuenta pública en **[ListenBrainz](https://listenbrainz.org/)** con escuchas registradas.
 
-### Opción 1: Instalar el archivo `.sflx` (PC y Móvil)
+### Opción 1: Añadir repositorio de extensiones en Mornye (Recomendada — PC y Móvil)
+
+1. Abre Mornye y ve a **Ajustes → Extensiones → Añadir repositorio de extensiones** (o **Repositorios**).
+2. Introduce la URL de este repositorio:
+   ```text
+   https://github.com/ItsZekken/mornye-ml-mixes
+   ```
+   *(Mornye resuelve automáticamente el archivo `registry.json` de la rama `main` y verifica el checksum SHA-256 del paquete `.sflx` publicado en GitHub Releases).*
+3. Busca **Mornye ML Mixes** en la categoría *Integraciones* y pulsa **Instalar**.
+
+### Opción 2: Instalar manualmente el archivo `.sflx` (PC y Móvil)
 
 1. Descarga `mornye-ml-mixes.sflx` desde la sección **Releases** del repositorio (o compílalo tú mismo con `npm run build` para obtener `dist/mornye-ml-mixes.sflx`).
 2. **En PC (Windows / macOS / Linux)**:
@@ -40,14 +50,6 @@ Analiza tu historial público de **ListenBrainz**, lo enriquece con metadatos y 
 3. **En Móvil (Android / iOS)**:
    - Copia o descarga `mornye-ml-mixes.sflx` en tu dispositivo.
    - Abre Mornye → **Ajustes → Extensiones → Instalar desde archivo** y elige `mornye-ml-mixes.sflx`.
-
-### Opción 2: Instalar desde un repositorio de extensiones (`registry.json`)
-
-Si publicas la extensión en un repositorio compatible con el registro de Mornye (como `mornyeapp/Mornye-Extension`):
-
-1. Abre **Ajustes → Extensiones → Repositorios** en Mornye (PC o Móvil).
-2. Añade la URL del repositorio de extensiones.
-3. Busca **Mornye ML Mixes** en la categoría *Integraciones* y pulsa **Instalar**.
 
 ### Configuración inicial
 
@@ -150,6 +152,7 @@ mornye-ml-mixes/
 ├── assets/
 │   └── icon.png                # Icono 512x512 RGBA PNG empaquetado en el .sflx
 ├── manifest.json               # Manifiesto oficial de extensión Mornye
+├── registry.json               # Índice de repositorio de extensiones para Mornye
 ├── src/
 │   ├── index.js                # Adaptador de runtime QuickJS, pipeline ML y métodos públicos
 │   ├── ml/

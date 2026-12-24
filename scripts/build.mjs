@@ -33,6 +33,7 @@ const SFLX_FILENAME = 'mornye-ml-mixes.sflx';
 const SFLX_PATH = path.join(DIST_DIR, SFLX_FILENAME);
 const SHA256_PATH = path.join(DIST_DIR, `${SFLX_FILENAME}.sha256`);
 const REGISTRY_ENTRY_PATH = path.join(DIST_DIR, 'registry-entry.json');
+const ROOT_REGISTRY_PATH = path.join(ROOT_DIR, 'registry.json');
 
 // Deterministic ZIP metadata: 2020-01-01 00:00:00 UTC, Unix -rw-r--r-- (0100644)
 const DOS_TIME_2020 = 0x0000;
@@ -808,6 +809,76 @@ function buildRegistryEntry(manifest, sha256) {
   return entry;
 }
 
+function validateHttpsUrl(rawUrl, label) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`registry.json ${label} is not a valid URL: ${JSON.stringify(rawUrl)}`);
+  }
+  if (parsed.protocol !== 'https:' || !parsed.hostname) {
+    throw new Error(`registry.json ${label} must use https:// with a valid host: ${JSON.stringify(rawUrl)}`);
+  }
+  return parsed;
+}
+
+function validateRootRegistry(manifest, builtSha256) {
+  if (!fs.existsSync(ROOT_REGISTRY_PATH)) {
+    return null;
+  }
+  const raw = fs.readFileSync(ROOT_REGISTRY_PATH, 'utf8');
+  if (Buffer.byteLength(raw, 'utf8') > 4 * 1024 * 1024) {
+    throw new Error('registry.json exceeds Mornye 4 MiB registry size limit');
+  }
+  let registry;
+  try {
+    registry = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`registry.json is not valid JSON: ${err.message}`);
+  }
+  if (!registry || typeof registry !== 'object' || Array.isArray(registry)) {
+    throw new Error('registry.json top-level value must be a JSON object');
+  }
+  if (!Number.isInteger(registry.version) || registry.version < 1) {
+    throw new Error(`registry.json "version" must be a positive integer, got ${JSON.stringify(registry.version)}`);
+  }
+  if (!Array.isArray(registry.extensions) || registry.extensions.length === 0) {
+    throw new Error('registry.json "extensions" must be a non-empty array');
+  }
+  const entry = registry.extensions.find((ext) => ext && ext.id === manifest.name);
+  if (!entry) {
+    throw new Error(`registry.json does not contain an extension entry with id "${manifest.name}"`);
+  }
+  if (entry.name !== manifest.name) {
+    throw new Error(`registry.json entry.name (${JSON.stringify(entry.name)}) does not match manifest.json name (${JSON.stringify(manifest.name)})`);
+  }
+  if (entry.version !== manifest.version) {
+    throw new Error(`registry.json entry.version (${JSON.stringify(entry.version)}) does not match manifest.json version (${JSON.stringify(manifest.version)})`);
+  }
+  if (typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
+    throw new Error(`registry.json entry.sha256 must be 64 lowercase hex chars, got ${JSON.stringify(entry.sha256)}`);
+  }
+  if (entry.sha256 !== builtSha256) {
+    throw new Error(`registry.json entry.sha256 (${entry.sha256}) does not match built .sflx SHA-256 (${builtSha256})`);
+  }
+  const downloadParsed = validateHttpsUrl(entry.download_url, 'entry.download_url');
+  if (!downloadParsed.pathname.toLowerCase().endsWith('.sflx')) {
+    throw new Error(`registry.json entry.download_url path must end with .sflx: ${JSON.stringify(entry.download_url)}`);
+  }
+  if (entry.icon_url !== undefined && entry.icon_url !== '') {
+    validateHttpsUrl(entry.icon_url, 'entry.icon_url');
+  }
+  if (entry.runtime !== undefined && String(entry.runtime).trim() !== '' && String(entry.runtime).trim().toLowerCase() !== 'javascript') {
+    throw new Error(`registry.json entry.runtime must be empty or "javascript", got ${JSON.stringify(entry.runtime)}`);
+  }
+  if (typeof manifest.minAppVersion === 'string' && manifest.minAppVersion.trim() !== '') {
+    if (entry.min_app_version !== manifest.minAppVersion) {
+      throw new Error(`registry.json entry.min_app_version (${JSON.stringify(entry.min_app_version)}) does not match manifest.json minAppVersion (${JSON.stringify(manifest.minAppVersion)})`);
+    }
+  }
+  return entry;
+}
+
 function sha256Hex(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
@@ -849,7 +920,7 @@ function runBuild() {
   fs.writeFileSync(SFLX_PATH, sflxBuf);
   const verifiedEntries = verifyZipArchive(sflxBuf);
 
-  // 4. Write SHA-256 & registry-entry.json
+  // 4. Write SHA-256 & registry-entry.json, and validate root registry.json
   const sflxSha256 = sha256Hex(sflxBuf);
   const bundleSha256 = sha256Hex(bundleBuf);
   fs.writeFileSync(SHA256_PATH, `${sflxSha256}  ${SFLX_FILENAME}\n`, 'utf8');
@@ -859,6 +930,8 @@ function runBuild() {
   const cleanEntry = JSON.parse(JSON.stringify(registryEntry));
   fs.writeFileSync(REGISTRY_ENTRY_PATH, `${JSON.stringify(cleanEntry, null, 2)}\n`, 'utf8');
 
+  const validatedRootRegistry = validateRootRegistry(manifest, sflxSha256);
+
   return {
     manifest,
     moduleIds,
@@ -867,6 +940,7 @@ function runBuild() {
     bundleSha256,
     sflxBuf,
     sflxSha256,
+    validatedRootRegistry,
   };
 }
 
@@ -901,6 +975,9 @@ function main() {
   console.log(`[build] Packaged dist/${SFLX_FILENAME} (${first.sflxBuf.length} bytes) [${first.verifiedEntries.join(', ')}]`);
   console.log(`[build] SHA-256: ${first.sflxSha256}`);
   console.log(`[build] Wrote dist/${SFLX_FILENAME}.sha256 and dist/registry-entry.json`);
+  if (first.validatedRootRegistry) {
+    console.log(`[build] Validated root registry.json (${first.validatedRootRegistry.id}@${first.validatedRootRegistry.version})`);
+  }
 }
 
 main();
