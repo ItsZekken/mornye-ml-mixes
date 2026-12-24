@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0; defaults to v<manifest.version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Verify & Publish .sflx Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build & verify deterministic .sflx package
+        run: node scripts/build.mjs --verify
+
+      - name: Run full offline test suite
+        run: node --test tests/*.test.cjs
+
+      - name: Verify checksum and .sflx archive integrity
+        run: |
+          (cd dist && sha256sum -c mornye-ml-mixes.sflx.sha256)
+          python3 -c '
+            import zipfile
+            with zipfile.ZipFile("dist/mornye-ml-mixes.sflx", "r") as zf:
+                names = zf.namelist()
+                assert names == ["LICENSE", "icon.png", "index.js", "manifest.json"], f"Unexpected entries: {names}"
+                assert zf.testzip() is None
+                for info in zf.infolist():
+                    assert info.compress_type == zipfile.ZIP_DEFLATED
+                    assert info.date_time == (2020, 1, 1, 0, 0, 0)
+                    assert info.create_system == 3
+                    assert info.external_attr == (0o100644 << 16)
+                print("Verified reproducible .sflx archive:", names)
+          '
+
+      - name: Publish GitHub Release with .sflx assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          VERSION=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("manifest.json","utf8")).version)')
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${VERSION}"
+          fi
+
+          SHA256=$(awk '{print $1}' dist/mornye-ml-mixes.sflx.sha256)
+          SIZE=$(stat -c%s dist/mornye-ml-mixes.sflx)
+
+          cat > /tmp/release-notes.md <<EOF
+          Versión **${TAG}** de **Mornye ML Mixes**: extensión de **Machine Learning 100% embebido en JavaScript** para el runtime QuickJS de Mornye (\`>= 5.3.0\`), sin servidores externos, sin claves API privadas y sin dependencias en tiempo de ejecución.
+
+          ### Motor de Machine Learning embebido
+          - **Vectores TF-IDF L2** sobre tags, géneros, cubetas de década (\`decade:*\`) y co-ocurrencia (\`co:*\`).
+          - **Análisis de sesiones y comportamiento**: decaimiento temporal exponencial, segmentación de sesiones (> 30 min), matriz dispersa **PPMI** (artista–artista y álbum–álbum), **perfil circadiano** de 4 franjas horarias (*mañana*, *tarde*, *noche*, *madrugada*), afinidad por escucha de álbum completo (>= 4 pistas consecutivas) y penalización de fatiga de 7 días.
+          - **Spherical K-Means determinista (\`k-means++\`)** con nombrado automático de 3 a 5 clústeres mediante TF-IDF discriminativo.
+          - **Scoring híbrido + Re-ranking MMR + Secuenciación fluida** por similitud coseno con límite de pistas por artista (\`maxPerArtist = 2\`).
+          - **Proveedores públicos integrados**: ListenBrainz (API + Labs), MusicBrainz / Cover Art Archive y Deezer Public API (portadas HD, tracklists verificados e ISRCs).
+          - **Feed de Explorar (\`getHomeFeed\`)** con 4 secciones (*Mix para este momento*, *Tus Mixes por Clúster*, *Álbumes recomendados para tu semana* y *Descubrimiento profundo de álbumes*) + \`getRelatedTracks\` y \`searchTracks\`.
+
+          ### Instalación en Mornye (PC y Móvil)
+          1. Descarga **\`mornye-ml-mixes.sflx\`** de los archivos adjuntos de este release.
+          2. **PC (Windows / macOS / Linux)** o **Móvil (Android / iOS)**: abre Mornye → **Ajustes → Extensiones → Instalar desde archivo (\`.sflx\`)** y selecciona \`mornye-ml-mixes.sflx\`.
+          3. Abre la configuración de **Mornye ML Mixes**, introduce tu usuario público de **ListenBrainz** (por ejemplo, \`ItsZekken\`), pulsa **Probar conexión** y luego **Reentrenar modelo ML** (o abre la pestaña **Explorar**).
+
+          ### Integridad (SHA-256)
+          \`\`\`text
+          ${SHA256}  mornye-ml-mixes.sflx
+          \`\`\`
+          - Paquete \`.sflx\` reproducible (\`ZIP_DEFLATED\` nivel 9, ${SIZE} bytes, verificado con \`node scripts/build.mjs --verify\` y suite offline de pruebas en Node 22).
+          - Se adjunta también \`registry-entry.json\` compatible con \`mornyeapp/Mornye-Extension\`.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" \
+              --title "${TAG} — Mornye ML Mixes" \
+              --notes-file /tmp/release-notes.md
+            gh release upload "${TAG}" \
+              dist/mornye-ml-mixes.sflx \
+              dist/mornye-ml-mixes.sflx.sha256 \
+              dist/registry-entry.json \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              dist/mornye-ml-mixes.sflx \
+              dist/mornye-ml-mixes.sflx.sha256 \
+              dist/registry-entry.json \
+              --title "${TAG} — Mornye ML Mixes" \
+              --notes-file /tmp/release-notes.md
+          fi
