@@ -1,16 +1,16 @@
 {
   "version": 1,
   "name": "Mornye ML Mixes",
-  "updated_at": "2026-12-24T00:00:00Z",
+  "updated_at": "2026-12-27T06:48:00Z",
   "extensions": [
     {
       "id": "mornye-ml-mixes",
       "name": "mornye-ml-mixes",
       "display_name": "Mornye ML Mixes",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "description": "Motor de Machine Learning 100% embebido en JavaScript sobre tu historial de ListenBrainz para mixes por clúster, franja horaria, álbumes recomendados y pistas relacionadas.",
-      "download_url": "https://github.com/ItsZekken/mornye-ml-mixes/releases/download/v0.1.0/mornye-ml-mixes.sflx",
-      "sha256": "5bf6c41b415b4d6bf95260fa64756c89878e0a1bfba2742192028a7c37194a2a",
+      "download_url": "https://github.com/ItsZekken/mornye-ml-mixes/releases/download/v0.2.0/mornye-ml-mixes.sflx",
+      "sha256": "ee98925ff4fe910f1bd4bf4c4041995bd59ba0ccfc7614436a7e87d2faf1aedb",
       "icon_url": "https://raw.githubusercontent.com/ItsZekken/mornye-ml-mixes/main/assets/icon.png",
       "category": "integration",
       "tags": [
@@ -21,7 +21,7 @@
         "recommendations"
       ],
       "downloads": 0,
-      "updated_at": "2026-12-24T00:00:00Z",
+      "updated_at": "2026-12-27T06:48:00Z",
       "min_app_version": "5.3.0"
     }
   ]

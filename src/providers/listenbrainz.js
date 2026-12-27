@@ -9,7 +9,7 @@
 
 const API_BASE = 'https://api.listenbrainz.org';
 const LABS_BASE = 'https://labs.api.listenbrainz.org';
-const USER_AGENT = 'MornyeMLMixes/0.1.0 (https://github.com/ItsZekken/mornye-ml-mixes)';
+const USER_AGENT = 'MornyeMLMixes/0.2.0 (https://github.com/ItsZekken/mornye-ml-mixes)';
 
 const DEFAULT_SIMILAR_ALGORITHM =
   'session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_true';

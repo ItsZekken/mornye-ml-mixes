@@ -1,7 +1,7 @@
 {
   "name": "mornye-ml-mixes",
   "displayName": "Mornye ML Mixes",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Motor de Machine Learning 100% embebido en JavaScript sobre tu historial de ListenBrainz para mixes por clúster, franja horaria, álbumes recomendados y pistas relacionadas.",
   "homepage": "https://github.com/ItsZekken/mornye-ml-mixes",
   "icon": "icon.png",

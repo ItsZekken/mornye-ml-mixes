@@ -13,7 +13,7 @@
 
 const MB_BASE = 'https://musicbrainz.org/ws/2';
 const CAA_BASE = 'https://coverartarchive.org';
-const USER_AGENT = 'MornyeMLMixes/0.1.0 (https://github.com/ItsZekken/mornye-ml-mixes)';
+const USER_AGENT = 'MornyeMLMixes/0.2.0 (https://github.com/ItsZekken/mornye-ml-mixes)';
 
 const TTL_ENTITY_SEC = 14 * 86400; // 14 days
 const TTL_SEARCH_SEC = 7 * 86400; // 7 days

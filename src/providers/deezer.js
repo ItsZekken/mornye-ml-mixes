@@ -8,7 +8,7 @@
  */
 
 const DEEZER_BASE = 'https://api.deezer.com';
-const USER_AGENT = 'MornyeMLMixes/0.1.0 (https://github.com/ItsZekken/mornye-ml-mixes)';
+const USER_AGENT = 'MornyeMLMixes/0.2.0 (https://github.com/ItsZekken/mornye-ml-mixes)';
 
 const TTL_ENTITY_SEC = 14 * 86400; // 14 days for tracks/albums by ID
 const TTL_SEARCH_SEC = 7 * 86400; // 7 days for search resolutions

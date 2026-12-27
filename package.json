@@ -1,6 +1,6 @@
 {
   "name": "mornye-ml-mixes",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Embedded Machine Learning personalized mixes and album recommendations for Mornye, powered by ListenBrainz, MusicBrainz, and Deezer.",
   "license": "MIT",
   "author": "ItsZekken",
