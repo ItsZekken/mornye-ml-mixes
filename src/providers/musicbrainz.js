@@ -325,9 +325,10 @@ function normalizeForCompare(str) {
   return String(str || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFC')
     .toLowerCase()
     .replace(/&/g, ' and ')
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -351,7 +352,7 @@ function parseYear(dateStr) {
 function mergeTagsAndGenres(raw) {
   const byName = new Map();
 
-  function addList(list, defaultWeight) {
+  function addList(list, defaultWeight, isGenre) {
     if (!Array.isArray(list)) {
       return;
     }
@@ -370,33 +371,64 @@ function mergeTagsAndGenres(raw) {
         continue;
       }
       const existing = byName.get(name);
-      if (!existing || count > existing.count) {
-        byName.set(name, { name: name, count: count });
+      if (!existing) {
+        byName.set(name, { name: name, count: count, isGenre: Boolean(isGenre) });
+      } else {
+        byName.set(name, {
+          name: name,
+          count: Math.max(existing.count, count),
+          isGenre: existing.isGenre || Boolean(isGenre),
+        });
       }
     }
   }
 
-  addList(raw && raw.genres, 2);
-  addList(raw && raw.tags, 1);
+  addList(raw && raw.genres, 2, true);
+  addList(raw && raw.tags, 1, false);
 
-  const tags = [];
-  byName.forEach(function (val) {
-    tags.push(val);
-  });
-
-  tags.sort(function (a, b) {
-    if (b.count !== a.count) {
-      return b.count - a.count;
-    }
-    return a.name.localeCompare(b.name);
-  });
-
-  const limited = tags.slice(0, 20);
-  const tagNames = [];
-  for (let i = 0; i < limited.length; i += 1) {
-    tagNames.push(limited[i].name);
+  function sortTagItems(list) {
+    list.sort(function (a, b) {
+      if (b.count !== a.count) {
+        return b.count - a.count;
+      }
+      if (a.isGenre !== b.isGenre) {
+        return a.isGenre ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return list;
   }
-  return { tags: limited, tagNames: tagNames };
+
+  const allTags = [];
+  const genres = [];
+  const userTags = [];
+
+  byName.forEach(function (val) {
+    allTags.push(val);
+    if (val.isGenre) {
+      genres.push(val);
+    } else {
+      userTags.push(val);
+    }
+  });
+
+  sortTagItems(allTags);
+  sortTagItems(genres);
+  sortTagItems(userTags);
+
+  const limitedTags = allTags.slice(0, 25);
+  const limitedGenres = genres.slice(0, 20);
+  const limitedUserTags = userTags.slice(0, 20);
+  const tagNames = [];
+  for (let i = 0; i < limitedTags.length; i += 1) {
+    tagNames.push(limitedTags[i].name);
+  }
+  return {
+    genres: limitedGenres,
+    userTags: limitedUserTags,
+    tags: limitedTags,
+    tagNames: tagNames,
+  };
 }
 
 function extractArtistCreditName(artistCredit) {
@@ -437,6 +469,17 @@ function extractArtistCreditMbids(artistCredit) {
   return out;
 }
 
+function isTokenBoundarySubstring(shorter, longer) {
+  const idx = longer.indexOf(shorter);
+  if (idx === -1) {
+    return false;
+  }
+  const beforeOk = idx === 0 || longer.charAt(idx - 1) === ' ';
+  const endIdx = idx + shorter.length;
+  const afterOk = endIdx === longer.length || longer.charAt(endIdx) === ' ';
+  return beforeOk && afterOk;
+}
+
 function textMatchScore(a, b) {
   const na = normalizeForCompare(a);
   const nb = normalizeForCompare(b);
@@ -446,11 +489,8 @@ function textMatchScore(a, b) {
   if (na === nb) {
     return 1;
   }
-  if (na.indexOf(nb) !== -1 || nb.indexOf(na) !== -1) {
-    return 0.85;
-  }
-  const tokensA = new Set(na.split(' '));
-  const tokensB = new Set(nb.split(' '));
+  const tokensA = new Set(na.split(' ').filter(Boolean));
+  const tokensB = new Set(nb.split(' ').filter(Boolean));
   let inter = 0;
   tokensA.forEach(function (t) {
     if (tokensB.has(t)) {
@@ -458,7 +498,15 @@ function textMatchScore(a, b) {
     }
   });
   const union = tokensA.size + tokensB.size - inter;
-  return union > 0 ? inter / union : 0;
+  let score = union > 0 ? inter / union : 0;
+
+  const shorter = na.length <= nb.length ? na : nb;
+  const longer = na.length <= nb.length ? nb : na;
+  if (isTokenBoundarySubstring(shorter, longer)) {
+    const lenRatio = shorter.length / longer.length;
+    score = Math.max(score, 0.50 + 0.45 * lenRatio);
+  }
+  return Math.max(0, Math.min(1, score));
 }
 
 /**
@@ -483,15 +531,19 @@ function getCoverArtUrl(mbid, size) {
   return CAA_BASE + '/release-group/' + encoded + '/front-' + resolvedSize;
 }
 
-function normalizeArtist(raw, fallbackMbid, fallbackName) {
+function normalizeArtist(raw, fallbackMbid, fallbackName, fromSearch) {
   if (!raw || typeof raw !== 'object') {
     return null;
   }
   const merged = mergeTagsAndGenres(raw);
   const lifeSpan = raw['life-span'] && typeof raw['life-span'] === 'object' ? raw['life-span'] : {};
-  const country = cleanString(raw.country || '') ||
-    (raw.area && typeof raw.area === 'object' ? cleanString(raw.area.name || '') : '') ||
-    null;
+  const areaObj = raw.area && typeof raw.area === 'object' ? raw.area : null;
+  const areaName = areaObj ? cleanString(areaObj.name || '') : '';
+  const areaIso = areaObj && Array.isArray(areaObj['iso-3166-1-codes']) && areaObj['iso-3166-1-codes'].length > 0
+    ? cleanString(areaObj['iso-3166-1-codes'][0])
+    : '';
+  const country = cleanString(raw.country || '') || areaIso || areaName || null;
+  const area = areaName || cleanString(raw.country || '') || null;
 
   return {
     mbid: cleanMbid(raw.id) || cleanMbid(fallbackMbid) || null,
@@ -499,16 +551,20 @@ function normalizeArtist(raw, fallbackMbid, fallbackName) {
     sortName: cleanString(raw['sort-name'] || '') || null,
     type: cleanString(raw.type || '') || null,
     country: country,
+    area: area,
     beginYear: parseYear(lifeSpan.begin),
     endYear: parseYear(lifeSpan.end),
     ended: Boolean(lifeSpan.ended),
+    genres: merged.genres,
+    userTags: merged.userTags,
     tags: merged.tags,
     tagNames: merged.tagNames,
+    fromSearch: Boolean(fromSearch),
   };
 }
 
 /**
- * Fetches MusicBrainz artist metadata (tags, country, life-span/begin year).
+ * Fetches MusicBrainz artist metadata (official genres, user tags, country, area, type, life-span).
  *
  * @param {object} ctx
  * @param {{ mbid?: string, name?: string }|string} query
@@ -535,8 +591,8 @@ function getArtistMetadata(ctx, query, options) {
     return null;
   }
 
-  const mbidCacheKey = mbid ? 'mb:artist:mbid:' + mbid : null;
-  const nameCacheKey = name ? 'mb:artist:name:' + normalizeForCompare(name) : null;
+  const mbidCacheKey = mbid ? 'mb:v2:artist:mbid:' + mbid : null;
+  const nameCacheKey = name ? 'mb:v2:artist:search:' + normalizeForCompare(name) : null;
 
   if (!opts.bypassCache) {
     if (mbidCacheKey) {
@@ -544,8 +600,7 @@ function getArtistMetadata(ctx, query, options) {
       if (cached.hit) {
         return cached.value;
       }
-    }
-    if (nameCacheKey) {
+    } else if (nameCacheKey) {
       const cached = safeCacheGet(ctx, nameCacheKey);
       if (cached.hit) {
         return cached.value;
@@ -557,10 +612,10 @@ function getArtistMetadata(ctx, query, options) {
     const url = MB_BASE + '/artist/' + encodeURIComponent(mbid) + '?inc=tags+genres&fmt=json';
     const res = mbHttpGet(ctx, url, opts);
     if (res.ok && res.data && typeof res.data === 'object') {
-      const normalized = normalizeArtist(res.data, mbid, name);
+      const normalized = normalizeArtist(res.data, mbid, name, false);
       safeCacheSet(ctx, mbidCacheKey, normalized, TTL_ENTITY_SEC);
       if (normalized && normalized.name) {
-        safeCacheSet(ctx, 'mb:artist:name:' + normalizeForCompare(normalized.name), normalized, TTL_SEARCH_SEC);
+        safeCacheSet(ctx, 'mb:v2:artist:search:' + normalizeForCompare(normalized.name), normalized, TTL_SEARCH_SEC);
       }
       return normalized;
     }
@@ -573,6 +628,13 @@ function getArtistMetadata(ctx, query, options) {
   }
 
   if (name) {
+    if (!opts.bypassCache && nameCacheKey && mbidCacheKey) {
+      const cachedSearch = safeCacheGet(ctx, nameCacheKey);
+      if (cachedSearch.hit) {
+        return cachedSearch.value;
+      }
+    }
+
     const lucene = 'artist:"' + escapeLucenePhrase(name) + '"';
     const url = MB_BASE + '/artist?query=' + encodeURIComponent(lucene) + '&limit=5&fmt=json';
     const res = mbHttpGet(ctx, url, opts);
@@ -586,6 +648,7 @@ function getArtistMetadata(ctx, query, options) {
     const candidates = res.data.artists;
     let best = null;
     let bestScore = -1;
+    let bestNameSim = 0;
 
     for (let i = 0; i < candidates.length; i += 1) {
       const cand = candidates[i];
@@ -597,27 +660,26 @@ function getArtistMetadata(ctx, query, options) {
       const combined = 0.65 * nameSim + 0.35 * mbScore;
       if (combined > bestScore) {
         bestScore = combined;
+        bestNameSim = nameSim;
         best = cand;
       }
     }
 
-    if (!best || bestScore < 0.55) {
+    if (!best || bestScore < 0.72 || bestNameSim < 0.65) {
       safeCacheSet(ctx, nameCacheKey, null, TTL_NEGATIVE_SEC);
       return null;
     }
 
-    const normalized = normalizeArtist(best, best.id, name);
+    // Never poison mb:v2:artist:mbid:<id> with Lucene search hits (which omit official genres).
+    const normalized = normalizeArtist(best, best.id, name, true);
     safeCacheSet(ctx, nameCacheKey, normalized, TTL_SEARCH_SEC);
-    if (normalized && normalized.mbid) {
-      safeCacheSet(ctx, 'mb:artist:mbid:' + normalized.mbid, normalized, TTL_ENTITY_SEC);
-    }
     return normalized;
   }
 
   return null;
 }
 
-function normalizeReleaseGroup(raw, fallbackMbid, fallbackArtist, fallbackTitle) {
+function normalizeReleaseGroup(raw, fallbackMbid, fallbackArtist, fallbackTitle, fromSearch) {
   if (!raw || typeof raw !== 'object') {
     return null;
   }
@@ -634,14 +696,17 @@ function normalizeReleaseGroup(raw, fallbackMbid, fallbackArtist, fallbackTitle)
     secondaryTypes: Array.isArray(raw['secondary-types']) ? raw['secondary-types'].slice() : [],
     firstReleaseDate: firstReleaseDate,
     year: parseYear(firstReleaseDate),
+    genres: merged.genres,
+    userTags: merged.userTags,
     tags: merged.tags,
     tagNames: merged.tagNames,
     coverArtUrl: resolvedMbid ? getCoverArtUrl(resolvedMbid) : null,
+    fromSearch: Boolean(fromSearch),
   };
 }
 
 /**
- * Fetches MusicBrainz release-group metadata (tags, first-release-date/year, primary type).
+ * Fetches MusicBrainz release-group metadata (genres, tags, first-release-date/year, primary type).
  *
  * @param {object} ctx
  * @param {{ mbid?: string, artist?: string, title?: string }} query
@@ -659,9 +724,9 @@ function getReleaseGroupMetadata(ctx, query, options) {
     return null;
   }
 
-  const mbidCacheKey = mbid ? 'mb:rg:mbid:' + mbid : null;
+  const mbidCacheKey = mbid ? 'mb:v2:rg:mbid:' + mbid : null;
   const searchCacheKey = title
-    ? 'mb:rg:q:' + normalizeForCompare(artist) + '|' + normalizeForCompare(title)
+    ? 'mb:v2:rg:search:' + normalizeForCompare(artist) + '|' + normalizeForCompare(title)
     : null;
 
   if (!opts.bypassCache) {
@@ -670,8 +735,7 @@ function getReleaseGroupMetadata(ctx, query, options) {
       if (cached.hit) {
         return cached.value;
       }
-    }
-    if (searchCacheKey) {
+    } else if (searchCacheKey) {
       const cached = safeCacheGet(ctx, searchCacheKey);
       if (cached.hit) {
         return cached.value;
@@ -683,7 +747,7 @@ function getReleaseGroupMetadata(ctx, query, options) {
     const url = MB_BASE + '/release-group/' + encodeURIComponent(mbid) + '?inc=tags+genres+artists&fmt=json';
     const res = mbHttpGet(ctx, url, opts);
     if (res.ok && res.data && typeof res.data === 'object') {
-      const normalized = normalizeReleaseGroup(res.data, mbid, artist, title);
+      const normalized = normalizeReleaseGroup(res.data, mbid, artist, title, false);
       safeCacheSet(ctx, mbidCacheKey, normalized, TTL_ENTITY_SEC);
       if (searchCacheKey) {
         safeCacheSet(ctx, searchCacheKey, normalized, TTL_SEARCH_SEC);
@@ -699,6 +763,13 @@ function getReleaseGroupMetadata(ctx, query, options) {
   }
 
   if (title) {
+    if (!opts.bypassCache && searchCacheKey && mbidCacheKey) {
+      const cachedSearch = safeCacheGet(ctx, searchCacheKey);
+      if (cachedSearch.hit) {
+        return cachedSearch.value;
+      }
+    }
+
     let lucene = 'releasegroup:"' + escapeLucenePhrase(title) + '"';
     if (artist) {
       lucene += ' AND artist:"' + escapeLucenePhrase(artist) + '"';
@@ -736,16 +807,14 @@ function getReleaseGroupMetadata(ctx, query, options) {
       }
     }
 
-    if (!best || bestScore < 0.50) {
+    if (!best || bestScore < 0.55) {
       safeCacheSet(ctx, searchCacheKey, null, TTL_NEGATIVE_SEC);
       return null;
     }
 
-    const normalized = normalizeReleaseGroup(best, best.id, artist, title);
+    // Never poison mb:v2:rg:mbid:<id> with Lucene search results.
+    const normalized = normalizeReleaseGroup(best, best.id, artist, title, true);
     safeCacheSet(ctx, searchCacheKey, normalized, TTL_SEARCH_SEC);
-    if (normalized && normalized.mbid) {
-      safeCacheSet(ctx, 'mb:rg:mbid:' + normalized.mbid, normalized, TTL_ENTITY_SEC);
-    }
     return normalized;
   }
 
@@ -794,7 +863,7 @@ function pickBestRelease(releases) {
   return best || releases[0];
 }
 
-function normalizeRecording(raw, fallbackMbid, fallbackArtist, fallbackTitle) {
+function normalizeRecording(raw, fallbackMbid, fallbackArtist, fallbackTitle, fromSearch) {
   if (!raw || typeof raw !== 'object') {
     return null;
   }
@@ -838,14 +907,17 @@ function normalizeRecording(raw, fallbackMbid, fallbackArtist, fallbackTitle) {
     releaseGroupPrimaryType: rg ? cleanString(rg['primary-type'] || '') || null : null,
     firstReleaseDate: firstDate,
     year: parseYear(firstDate),
+    genres: merged.genres,
+    userTags: merged.userTags,
     tags: merged.tags,
     tagNames: merged.tagNames,
     coverArtUrl: rgMbid ? getCoverArtUrl(rgMbid) : null,
+    fromSearch: Boolean(fromSearch),
   };
 }
 
 /**
- * Fetches MusicBrainz recording metadata (tags, release-group info, ISRCs).
+ * Fetches MusicBrainz recording metadata (genres, tags, release-group info, ISRCs).
  *
  * @param {object} ctx
  * @param {{ mbid?: string, artist?: string, title?: string }} query
@@ -863,9 +935,9 @@ function getRecordingMetadata(ctx, query, options) {
     return null;
   }
 
-  const mbidCacheKey = mbid ? 'mb:rec:mbid:' + mbid : null;
+  const mbidCacheKey = mbid ? 'mb:v2:rec:mbid:' + mbid : null;
   const searchCacheKey = title
-    ? 'mb:rec:q:' + normalizeForCompare(artist) + '|' + normalizeForCompare(title)
+    ? 'mb:v2:rec:search:' + normalizeForCompare(artist) + '|' + normalizeForCompare(title)
     : null;
 
   if (!opts.bypassCache) {
@@ -874,8 +946,7 @@ function getRecordingMetadata(ctx, query, options) {
       if (cached.hit) {
         return cached.value;
       }
-    }
-    if (searchCacheKey) {
+    } else if (searchCacheKey) {
       const cached = safeCacheGet(ctx, searchCacheKey);
       if (cached.hit) {
         return cached.value;
@@ -891,7 +962,7 @@ function getRecordingMetadata(ctx, query, options) {
       '?inc=tags+genres+isrcs+artists+releases+release-groups&fmt=json';
     const res = mbHttpGet(ctx, url, opts);
     if (res.ok && res.data && typeof res.data === 'object') {
-      const normalized = normalizeRecording(res.data, mbid, artist, title);
+      const normalized = normalizeRecording(res.data, mbid, artist, title, false);
       safeCacheSet(ctx, mbidCacheKey, normalized, TTL_ENTITY_SEC);
       if (searchCacheKey) {
         safeCacheSet(ctx, searchCacheKey, normalized, TTL_SEARCH_SEC);
@@ -907,6 +978,13 @@ function getRecordingMetadata(ctx, query, options) {
   }
 
   if (title) {
+    if (!opts.bypassCache && searchCacheKey && mbidCacheKey) {
+      const cachedSearch = safeCacheGet(ctx, searchCacheKey);
+      if (cachedSearch.hit) {
+        return cachedSearch.value;
+      }
+    }
+
     let lucene = 'recording:"' + escapeLucenePhrase(title) + '"';
     if (artist) {
       lucene += ' AND artist:"' + escapeLucenePhrase(artist) + '"';
@@ -943,16 +1021,14 @@ function getRecordingMetadata(ctx, query, options) {
       }
     }
 
-    if (!best || bestScore < 0.50) {
+    if (!best || bestScore < 0.55) {
       safeCacheSet(ctx, searchCacheKey, null, TTL_NEGATIVE_SEC);
       return null;
     }
 
-    const normalized = normalizeRecording(best, best.id, artist, title);
+    // Never poison mb:v2:rec:mbid:<id> with Lucene search results.
+    const normalized = normalizeRecording(best, best.id, artist, title, true);
     safeCacheSet(ctx, searchCacheKey, normalized, TTL_SEARCH_SEC);
-    if (normalized && normalized.mbid) {
-      safeCacheSet(ctx, 'mb:rec:mbid:' + normalized.mbid, normalized, TTL_ENTITY_SEC);
-    }
     return normalized;
   }
 
@@ -963,6 +1039,7 @@ module.exports = {
   MB_BASE: MB_BASE,
   CAA_BASE: CAA_BASE,
   USER_AGENT: USER_AGENT,
+  normalizeForCompare: normalizeForCompare,
   createRequestBudget: createRequestBudget,
   getArtistMetadata: getArtistMetadata,
   getReleaseGroupMetadata: getReleaseGroupMetadata,

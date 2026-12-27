@@ -18,7 +18,11 @@ const TTL_LISTENS_SEC = 600; // 10 minutes
 const TTL_STATS_SEC = 3600; // 1 hour
 const TTL_CF_SEC = 3600; // 1 hour
 const TTL_SIMILAR_SEC = 7 * 86400; // 7 days
+const TTL_METADATA_SEC = 14 * 86400; // 14 days
 const TTL_NEGATIVE_SEC = 300; // 5 minutes
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEEZER_ARTIST_URL_RE = /deezer\.com\/(?:[a-z]{2}\/)?artist\/(\d+)/i;
 
 const VALID_RANGES = new Set([
   'this_week',
@@ -287,6 +291,76 @@ function normalizeMbidArray(values) {
   return out;
 }
 
+function extractListenArtistCredits(mapping, artistName, artistMbids) {
+  const out = [];
+  const seen = new Set();
+
+  if (mapping && Array.isArray(mapping.artists)) {
+    for (let i = 0; i < mapping.artists.length; i += 1) {
+      const entry = mapping.artists[i];
+      if (!entry || typeof entry !== 'object') {
+        continue;
+      }
+      const name = cleanString(entry.artist_credit_name || entry.name || entry.artist_name || '');
+      const mbid = cleanMbid(entry.artist_mbid || entry.mbid || null);
+      if (!name && !mbid) {
+        continue;
+      }
+      const key = (mbid || '') + '|' + name.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ name: name, mbid: mbid });
+      }
+    }
+  }
+
+  if (out.length === 0 && (artistName || (Array.isArray(artistMbids) && artistMbids.length > 0))) {
+    if (Array.isArray(artistMbids) && artistMbids.length === 1 && artistName) {
+      out.push({ name: artistName, mbid: artistMbids[0] });
+    } else if (Array.isArray(artistMbids) && artistMbids.length > 0) {
+      for (let i = 0; i < artistMbids.length; i += 1) {
+        out.push({ name: i === 0 ? artistName : '', mbid: artistMbids[i] });
+      }
+    } else if (artistName) {
+      out.push({ name: artistName, mbid: null });
+    }
+  }
+
+  return out;
+}
+
+function extractListenUserTags(additional) {
+  const out = [];
+  const seen = new Set();
+  const rawTags = additional && additional.tags;
+
+  function addTag(val) {
+    const cleaned = cleanString(val);
+    if (!cleaned) {
+      return;
+    }
+    const lower = cleaned.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(cleaned);
+    }
+  }
+
+  if (Array.isArray(rawTags)) {
+    for (let i = 0; i < rawTags.length; i += 1) {
+      if (typeof rawTags[i] === 'string') {
+        addTag(rawTags[i]);
+      }
+    }
+  } else if (typeof rawTags === 'string') {
+    const parts = rawTags.split(',');
+    for (let i = 0; i < parts.length; i += 1) {
+      addTag(parts[i]);
+    }
+  }
+  return out;
+}
+
 /**
  * Normalizes a raw ListenBrainz listen object into a clean flat record.
  *
@@ -329,10 +403,17 @@ function normalizeListen(raw) {
     additional.artist_mbid ? [additional.artist_mbid] : []
   ));
 
+  const caaReleaseMbid = cleanMbid(
+    mapping.caa_release_mbid ||
+    additional.caa_release_mbid ||
+    raw.caa_release_mbid ||
+    null
+  );
+
   const releaseMbid = cleanMbid(
     mapping.release_mbid ||
     additional.release_mbid ||
-    mapping.caa_release_mbid ||
+    caaReleaseMbid ||
     raw.release_mbid ||
     null
   );
@@ -344,17 +425,36 @@ function normalizeListen(raw) {
     null
   );
 
+  const isrc = cleanString(additional.isrc || raw.isrc || '').toUpperCase() || null;
+
+  let durationMs = null;
+  const rawDurMs = Number(additional.duration_ms);
+  const rawDur = Number(additional.duration);
+  if (Number.isFinite(rawDurMs) && rawDurMs > 0) {
+    durationMs = Math.round(rawDurMs);
+  } else if (Number.isFinite(rawDur) && rawDur > 0) {
+    durationMs = rawDur > 10000 ? Math.round(rawDur) : Math.round(rawDur * 1000);
+  }
+
+  const artistCredits = extractListenArtistCredits(mapping, artistName, artistMbids);
+  const userTags = extractListenUserTags(additional);
+
   const tsNum = Number(raw.listened_at);
   const listenedAt = Number.isFinite(tsNum) && tsNum >= 0 ? Math.floor(tsNum) : 0;
 
   return {
     trackName: trackName,
     artistName: artistName,
+    artistCredits: artistCredits,
     releaseName: releaseName,
     recordingMbid: recordingMbid,
     artistMbids: artistMbids,
     releaseMbid: releaseMbid,
     releaseGroupMbid: releaseGroupMbid,
+    caaReleaseMbid: caaReleaseMbid,
+    isrc: isrc,
+    durationMs: durationMs,
+    userTags: userTags,
     listenedAt: listenedAt,
   };
 }
@@ -831,6 +931,585 @@ function fetchCfRecommendations(ctx, username, count, options) {
   return out;
 }
 
+function isValidUuid(value) {
+  return typeof value === 'string' && UUID_RE.test(value.trim());
+}
+
+function normalizeUuidArray(values, maxItems) {
+  const out = [];
+  const seen = new Set();
+  const limit = Number.isFinite(maxItems) && maxItems > 0 ? Math.floor(maxItems) : Infinity;
+
+  function addOne(val) {
+    if (out.length >= limit) {
+      return;
+    }
+    const cleaned = cleanMbid(val);
+    if (cleaned && isValidUuid(cleaned) && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+
+  if (Array.isArray(values)) {
+    for (let i = 0; i < values.length; i += 1) {
+      const entry = values[i];
+      if (typeof entry === 'string') {
+        addOne(entry);
+      } else if (entry && typeof entry === 'object') {
+        addOne(entry.mbid || entry.recording_mbid || entry.artist_mbid || entry.release_group_mbid);
+      }
+    }
+  } else if (typeof values === 'string') {
+    addOne(values);
+  }
+  return out;
+}
+
+function parseMetaYear(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const y = Math.floor(value);
+    return y >= 1000 && y <= 2100 ? y : null;
+  }
+  if (typeof value === 'string') {
+    const match = value.trim().match(/^(\d{4})/);
+    if (match) {
+      const y = Number(match[1]);
+      return Number.isFinite(y) && y >= 1000 && y <= 2100 ? y : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts a numeric Deezer artist ID from ListenBrainz metadata `rels`
+ * (supports both object maps `{ "free streaming": "https://www.deezer.com/artist/1069" }`
+ * and array forms `[{ url: "..." }]` or `["..."]`).
+ *
+ * @param {object|Array|null|undefined} rels
+ * @returns {string|null}
+ */
+function parseDeezerArtistIdFromRels(rels) {
+  if (!rels) {
+    return null;
+  }
+
+  function matchUrl(candidate) {
+    if (typeof candidate !== 'string' || !candidate) {
+      return null;
+    }
+    const m = candidate.match(DEEZER_ARTIST_URL_RE);
+    return m && m[1] ? m[1] : null;
+  }
+
+  if (typeof rels === 'string') {
+    return matchUrl(rels);
+  }
+
+  if (Array.isArray(rels)) {
+    for (let i = 0; i < rels.length; i += 1) {
+      const item = rels[i];
+      if (typeof item === 'string') {
+        const hit = matchUrl(item);
+        if (hit) {
+          return hit;
+        }
+      } else if (item && typeof item === 'object') {
+        const hit = matchUrl(item.url || item.target || item.href || item.value || '');
+        if (hit) {
+          return hit;
+        }
+      }
+    }
+    return null;
+  }
+
+  if (typeof rels === 'object') {
+    const keys = Object.keys(rels);
+    for (let i = 0; i < keys.length; i += 1) {
+      const val = rels[keys[i]];
+      if (typeof val === 'string') {
+        const hit = matchUrl(val);
+        if (hit) {
+          return hit;
+        }
+      } else if (Array.isArray(val)) {
+        const hit = parseDeezerArtistIdFromRels(val);
+        if (hit) {
+          return hit;
+        }
+      } else if (val && typeof val === 'object') {
+        const hit = matchUrl(val.url || val.target || val.href || '');
+        if (hit) {
+          return hit;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function normalizeLbTagList(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return [];
+  }
+  const byName = new Map();
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i];
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const name = cleanString(item.tag || item.name || '').toLowerCase();
+    if (!name) {
+      continue;
+    }
+    const rawCount = Number(item.count);
+    const count = Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 1;
+    const isGenre = Boolean(item.genre_mbid || item.isGenre);
+    const existing = byName.get(name);
+    if (!existing) {
+      byName.set(name, { name: name, count: count, isGenre: isGenre });
+    } else {
+      byName.set(name, {
+        name: name,
+        count: Math.max(existing.count, count),
+        isGenre: existing.isGenre || isGenre,
+      });
+    }
+  }
+
+  const out = [];
+  byName.forEach(function (val) {
+    out.push(val);
+  });
+  out.sort(function (a, b) {
+    if (b.count !== a.count) {
+      return b.count - a.count;
+    }
+    if (a.isGenre !== b.isGenre) {
+      return a.isGenre ? -1 : 1;
+    }
+    return a.name.localeCompare(b.name);
+  });
+  return out.slice(0, 30);
+}
+
+function normalizeLbMetaArtists(rawArtists) {
+  if (!Array.isArray(rawArtists) || rawArtists.length === 0) {
+    return [];
+  }
+  const out = [];
+  for (let i = 0; i < rawArtists.length; i += 1) {
+    const a = rawArtists[i];
+    if (!a || typeof a !== 'object') {
+      continue;
+    }
+    const mbid = cleanMbid(a.artist_mbid || a.mbid || a.id);
+    const name = cleanString(a.name || a.artist_name || '');
+    if (!mbid && !name) {
+      continue;
+    }
+    out.push({
+      mbid: mbid,
+      name: name,
+      area: cleanString(a.area || '') || null,
+      type: cleanString(a.type || '') || null,
+      deezerArtistId: parseDeezerArtistIdFromRels(a.rels),
+    });
+  }
+  return out;
+}
+
+function normalizeRecordingMetadataEntry(mbid, raw) {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const rec = raw.recording && typeof raw.recording === 'object' ? raw.recording : {};
+  const rel = raw.release && typeof raw.release === 'object' ? raw.release : {};
+  const art = raw.artist && typeof raw.artist === 'object' ? raw.artist : {};
+  const tag = raw.tag && typeof raw.tag === 'object' ? raw.tag : {};
+
+  const rawLen = Number(rec.length);
+  const lengthMs = Number.isFinite(rawLen) && rawLen > 0 ? Math.round(rawLen) : null;
+  const caaId = rel.caa_id !== undefined && rel.caa_id !== null ? rel.caa_id : null;
+
+  return {
+    mbid: mbid,
+    name: cleanString(rec.name || raw.name || ''),
+    lengthMs: lengthMs,
+    releaseName: cleanString(rel.name || '') || null,
+    releaseMbid: cleanMbid(rel.mbid),
+    releaseGroupMbid: cleanMbid(rel.release_group_mbid),
+    releaseYear: parseMetaYear(rel.year) || parseMetaYear(rel.date) || null,
+    caaId: caaId,
+    caaReleaseMbid: cleanMbid(rel.caa_release_mbid),
+    artists: normalizeLbMetaArtists(art.artists),
+    recordingTags: normalizeLbTagList(tag.recording),
+    releaseGroupTags: normalizeLbTagList(tag.release_group),
+    artistTags: normalizeLbTagList(tag.artist),
+  };
+}
+
+/**
+ * Bulk-fetches public ListenBrainz recording metadata (recording/release-group/artist
+ * tags with `isGenre` provenance, release year, and artist area/type/Deezer ID).
+ *
+ * Uses `GET /1/metadata/recording/?recording_mbids=...&inc=artist%20tag%20release`
+ * in chunks of up to 25 MBIDs per request with 14-day per-MBID caching.
+ *
+ * @param {object} ctx
+ * @param {Array<string>|string} recordingMbids
+ * @param {object} [options]
+ * @returns {Object<string, object>}
+ */
+function fetchRecordingMetadataBulk(ctx, recordingMbids, options) {
+  const opts = options || {};
+  const maxMbids = Number.isFinite(opts.maxMbids) && opts.maxMbids > 0 ? Math.floor(opts.maxMbids) : 200;
+  const chunkSize = Number.isFinite(opts.chunkSize) && opts.chunkSize > 0
+    ? Math.min(Math.floor(opts.chunkSize), 25)
+    : 25;
+  const cacheTtl = Number.isFinite(opts.cacheTtlSec) ? opts.cacheTtlSec : TTL_METADATA_SEC;
+
+  const mbids = normalizeUuidArray(recordingMbids, maxMbids);
+  const result = Object.create(null);
+  if (mbids.length === 0) {
+    return result;
+  }
+
+  const uncached = [];
+  for (let i = 0; i < mbids.length; i += 1) {
+    const id = mbids[i];
+    const cacheKey = 'lb:v2:meta:rec:' + id;
+    if (!opts.bypassCache && cacheTtl > 0) {
+      const cached = safeCacheGet(ctx, cacheKey);
+      if (cached.hit) {
+        if (cached.value) {
+          result[id] = cached.value;
+        }
+        continue;
+      }
+    }
+    uncached.push(id);
+  }
+
+  for (let start = 0; start < uncached.length; start += chunkSize) {
+    const chunk = uncached.slice(start, start + chunkSize);
+    const url =
+      API_BASE +
+      '/1/metadata/recording/?recording_mbids=' +
+      encodeURIComponent(chunk.join(',')) +
+      '&inc=artist%20tag%20release';
+
+    const res = httpGetJson(ctx, url, { maxRetries: 1 });
+    if (!res.ok || !res.data || typeof res.data !== 'object') {
+      if (!res.ok) {
+        safeLog(ctx, 'warn', 'fetchRecordingMetadataBulk chunk failed: ' + (res.error || ('HTTP ' + res.status)));
+      }
+      continue;
+    }
+
+    const returnedByMbid = Object.create(null);
+    if (Array.isArray(res.data)) {
+      for (let i = 0; i < res.data.length; i += 1) {
+        const entry = res.data[i];
+        const eid = cleanMbid(entry && (entry.recording_mbid || entry.mbid));
+        if (eid) {
+          returnedByMbid[eid] = entry;
+        }
+      }
+    } else {
+      const keys = Object.keys(res.data);
+      for (let i = 0; i < keys.length; i += 1) {
+        const eid = cleanMbid(keys[i]);
+        if (eid) {
+          returnedByMbid[eid] = res.data[keys[i]];
+        }
+      }
+    }
+
+    for (let i = 0; i < chunk.length; i += 1) {
+      const id = chunk[i];
+      const raw = returnedByMbid[id];
+      const normalized = raw ? normalizeRecordingMetadataEntry(id, raw) : null;
+      if (normalized) {
+        result[id] = normalized;
+        if (cacheTtl > 0) {
+          safeCacheSet(ctx, 'lb:v2:meta:rec:' + id, normalized, cacheTtl);
+        }
+      } else if (cacheTtl > 0) {
+        safeCacheSet(ctx, 'lb:v2:meta:rec:' + id, null, TTL_NEGATIVE_SEC);
+      }
+    }
+  }
+
+  return result;
+}
+
+function normalizeArtistMetadataEntry(fallbackMbid, raw) {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const mbid = cleanMbid(raw.artist_mbid || raw.mbid || raw.id || fallbackMbid);
+  if (!mbid) {
+    return null;
+  }
+  const rawTagList = raw.tag && typeof raw.tag === 'object'
+    ? (Array.isArray(raw.tag.artist) ? raw.tag.artist : (Array.isArray(raw.tag) ? raw.tag : []))
+    : (Array.isArray(raw.tags) ? raw.tags : []);
+  const allTags = normalizeLbTagList(rawTagList);
+  const genres = [];
+  const tags = [];
+  for (let i = 0; i < allTags.length; i += 1) {
+    if (allTags[i].isGenre) {
+      genres.push(allTags[i]);
+    } else {
+      tags.push(allTags[i]);
+    }
+  }
+
+  return {
+    mbid: mbid,
+    name: cleanString(raw.name || raw.artist_name || ''),
+    area: cleanString(raw.area || '') || null,
+    type: cleanString(raw.type || '') || null,
+    beginYear: parseMetaYear(raw.begin_year),
+    deezerArtistId: parseDeezerArtistIdFromRels(raw.rels),
+    genres: genres,
+    tags: tags,
+    allTags: allTags,
+  };
+}
+
+/**
+ * Bulk-fetches public ListenBrainz artist metadata (official genres vs user tags,
+ * area, type, beginYear, and exact Deezer artist ID parsed from `rels`).
+ *
+ * Uses `GET /1/metadata/artist/?artist_mbids=...&inc=tag` in chunks of up to 25 MBIDs.
+ *
+ * @param {object} ctx
+ * @param {Array<string>|string} artistMbids
+ * @param {object} [options]
+ * @returns {Object<string, object>}
+ */
+function fetchArtistMetadataBulk(ctx, artistMbids, options) {
+  const opts = options || {};
+  const maxMbids = Number.isFinite(opts.maxMbids) && opts.maxMbids > 0 ? Math.floor(opts.maxMbids) : 200;
+  const chunkSize = Number.isFinite(opts.chunkSize) && opts.chunkSize > 0
+    ? Math.min(Math.floor(opts.chunkSize), 25)
+    : 25;
+  const cacheTtl = Number.isFinite(opts.cacheTtlSec) ? opts.cacheTtlSec : TTL_METADATA_SEC;
+
+  const mbids = normalizeUuidArray(artistMbids, maxMbids);
+  const result = Object.create(null);
+  if (mbids.length === 0) {
+    return result;
+  }
+
+  const uncached = [];
+  for (let i = 0; i < mbids.length; i += 1) {
+    const id = mbids[i];
+    const cacheKey = 'lb:v2:meta:artist:' + id;
+    if (!opts.bypassCache && cacheTtl > 0) {
+      const cached = safeCacheGet(ctx, cacheKey);
+      if (cached.hit) {
+        if (cached.value) {
+          result[id] = cached.value;
+        }
+        continue;
+      }
+    }
+    uncached.push(id);
+  }
+
+  for (let start = 0; start < uncached.length; start += chunkSize) {
+    const chunk = uncached.slice(start, start + chunkSize);
+    const url =
+      API_BASE +
+      '/1/metadata/artist/?artist_mbids=' +
+      encodeURIComponent(chunk.join(',')) +
+      '&inc=tag';
+
+    const res = httpGetJson(ctx, url, { maxRetries: 1 });
+    if (!res.ok || !res.data || typeof res.data !== 'object') {
+      if (!res.ok) {
+        safeLog(ctx, 'warn', 'fetchArtistMetadataBulk chunk failed: ' + (res.error || ('HTTP ' + res.status)));
+      }
+      continue;
+    }
+
+    const returnedByMbid = Object.create(null);
+    if (Array.isArray(res.data)) {
+      for (let i = 0; i < res.data.length; i += 1) {
+        const entry = res.data[i];
+        const eid = cleanMbid(entry && (entry.artist_mbid || entry.mbid || entry.id));
+        if (eid) {
+          returnedByMbid[eid] = entry;
+        }
+      }
+    } else {
+      const keys = Object.keys(res.data);
+      for (let i = 0; i < keys.length; i += 1) {
+        const eid = cleanMbid(keys[i]);
+        if (eid) {
+          returnedByMbid[eid] = res.data[keys[i]];
+        }
+      }
+    }
+
+    for (let i = 0; i < chunk.length; i += 1) {
+      const id = chunk[i];
+      const raw = returnedByMbid[id];
+      const normalized = raw ? normalizeArtistMetadataEntry(id, raw) : null;
+      if (normalized) {
+        result[id] = normalized;
+        if (cacheTtl > 0) {
+          safeCacheSet(ctx, 'lb:v2:meta:artist:' + id, normalized, cacheTtl);
+        }
+      } else if (cacheTtl > 0) {
+        safeCacheSet(ctx, 'lb:v2:meta:artist:' + id, null, TTL_NEGATIVE_SEC);
+      }
+    }
+  }
+
+  return result;
+}
+
+function normalizeReleaseGroupMetadataEntry(mbid, raw) {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const rg = raw.release_group && typeof raw.release_group === 'object' ? raw.release_group : {};
+  const rel = raw.release && typeof raw.release === 'object' ? raw.release : {};
+  const art = raw.artist && typeof raw.artist === 'object' ? raw.artist : {};
+  const tag = raw.tag && typeof raw.tag === 'object' ? raw.tag : {};
+
+  const allTags = normalizeLbTagList(tag.release_group);
+  const genres = [];
+  const tags = [];
+  for (let i = 0; i < allTags.length; i += 1) {
+    if (allTags[i].isGenre) {
+      genres.push(allTags[i]);
+    } else {
+      tags.push(allTags[i]);
+    }
+  }
+
+  const releaseYear =
+    parseMetaYear(rg.date) ||
+    parseMetaYear(rg.year) ||
+    parseMetaYear(rel.date) ||
+    parseMetaYear(rel.year) ||
+    null;
+
+  return {
+    mbid: mbid,
+    name: cleanString(rg.name || rel.name || raw.name || ''),
+    type: cleanString(rg.type || rel.type || '') || null,
+    releaseYear: releaseYear,
+    artists: normalizeLbMetaArtists(art.artists),
+    genres: genres,
+    tags: tags,
+    allTags: allTags,
+    artistTags: normalizeLbTagList(tag.artist),
+  };
+}
+
+/**
+ * Bulk-fetches public ListenBrainz release-group metadata (actual release year,
+ * release-group genres/tags, and artist metadata).
+ *
+ * Uses `GET /1/metadata/release_group/?release_group_mbids=...&inc=artist%20tag%20release`
+ * in chunks of up to 25 MBIDs per request.
+ *
+ * @param {object} ctx
+ * @param {Array<string>|string} rgMbids
+ * @param {object} [options]
+ * @returns {Object<string, object>}
+ */
+function fetchReleaseGroupMetadataBulk(ctx, rgMbids, options) {
+  const opts = options || {};
+  const maxMbids = Number.isFinite(opts.maxMbids) && opts.maxMbids > 0 ? Math.floor(opts.maxMbids) : 200;
+  const chunkSize = Number.isFinite(opts.chunkSize) && opts.chunkSize > 0
+    ? Math.min(Math.floor(opts.chunkSize), 25)
+    : 25;
+  const cacheTtl = Number.isFinite(opts.cacheTtlSec) ? opts.cacheTtlSec : TTL_METADATA_SEC;
+
+  const mbids = normalizeUuidArray(rgMbids, maxMbids);
+  const result = Object.create(null);
+  if (mbids.length === 0) {
+    return result;
+  }
+
+  const uncached = [];
+  for (let i = 0; i < mbids.length; i += 1) {
+    const id = mbids[i];
+    const cacheKey = 'lb:v2:meta:rg:' + id;
+    if (!opts.bypassCache && cacheTtl > 0) {
+      const cached = safeCacheGet(ctx, cacheKey);
+      if (cached.hit) {
+        if (cached.value) {
+          result[id] = cached.value;
+        }
+        continue;
+      }
+    }
+    uncached.push(id);
+  }
+
+  for (let start = 0; start < uncached.length; start += chunkSize) {
+    const chunk = uncached.slice(start, start + chunkSize);
+    const url =
+      API_BASE +
+      '/1/metadata/release_group/?release_group_mbids=' +
+      encodeURIComponent(chunk.join(',')) +
+      '&inc=artist%20tag%20release';
+
+    const res = httpGetJson(ctx, url, { maxRetries: 1 });
+    if (!res.ok || !res.data || typeof res.data !== 'object') {
+      if (!res.ok) {
+        safeLog(ctx, 'warn', 'fetchReleaseGroupMetadataBulk chunk failed: ' + (res.error || ('HTTP ' + res.status)));
+      }
+      continue;
+    }
+
+    const returnedByMbid = Object.create(null);
+    if (Array.isArray(res.data)) {
+      for (let i = 0; i < res.data.length; i += 1) {
+        const entry = res.data[i];
+        const eid = cleanMbid(entry && (entry.release_group_mbid || entry.mbid));
+        if (eid) {
+          returnedByMbid[eid] = entry;
+        }
+      }
+    } else {
+      const keys = Object.keys(res.data);
+      for (let i = 0; i < keys.length; i += 1) {
+        const eid = cleanMbid(keys[i]);
+        if (eid) {
+          returnedByMbid[eid] = res.data[keys[i]];
+        }
+      }
+    }
+
+    for (let i = 0; i < chunk.length; i += 1) {
+      const id = chunk[i];
+      const raw = returnedByMbid[id];
+      const normalized = raw ? normalizeReleaseGroupMetadataEntry(id, raw) : null;
+      if (normalized) {
+        result[id] = normalized;
+        if (cacheTtl > 0) {
+          safeCacheSet(ctx, 'lb:v2:meta:rg:' + id, normalized, cacheTtl);
+        }
+      } else if (cacheTtl > 0) {
+        safeCacheSet(ctx, 'lb:v2:meta:rg:' + id, null, TTL_NEGATIVE_SEC);
+      }
+    }
+  }
+
+  return result;
+}
+
 function extractLabsRows(data) {
   if (Array.isArray(data)) {
     return data;
@@ -861,8 +1540,9 @@ function querySimilarArtistsRaw(ctx, mbids, algorithm) {
 
 /**
  * Queries ListenBrainz Labs similar-artists endpoint for one or more seed artist MBIDs.
- * Supports batch or per-MBID GET queries, caches results per seed MBID, and degrades
- * gracefully to `[]` if Labs returns non-200 or empty data.
+ * Defaults to 1 seed per GET (`batch: false`) so cross-genre seeds can never cross-contaminate.
+ * If `batch: true` is explicitly requested and any returned row lacks a matching `reference_mbid`,
+ * automatically falls back to per-MBID GETs without poisoning `chunk[0]` or negatively caching siblings.
  *
  * @param {object} ctx
  * @param {string|Array<string>} artistMbids
@@ -883,7 +1563,7 @@ function fetchSimilarArtists(ctx, artistMbids, options) {
   const limit = Number.isFinite(opts.limit) && opts.limit > 0
     ? Math.floor(opts.limit)
     : 50;
-  const batchEnabled = opts.batch !== false;
+  const batchEnabled = opts.batch === true;
   const batchSize = Number.isFinite(opts.batchSize) && opts.batchSize > 0
     ? Math.min(Math.floor(opts.batchSize), 10)
     : 5;
@@ -897,7 +1577,7 @@ function fetchSimilarArtists(ctx, artistMbids, options) {
 
   for (let i = 0; i < selectedSeeds.length; i += 1) {
     const mbid = selectedSeeds[i];
-    const cacheKey = 'lb:similar:' + mbid + ':' + algorithm;
+    const cacheKey = 'lb:v2:similar:' + mbid + ':' + algorithm;
     if (!opts.bypassCache && cacheTtl > 0) {
       const cached = safeCacheGet(ctx, cacheKey);
       if (cached.hit && Array.isArray(cached.value)) {
@@ -911,7 +1591,7 @@ function fetchSimilarArtists(ctx, artistMbids, options) {
   function storeSeedRows(mbid, rows, isNegative) {
     perSeedRows.set(mbid, rows);
     if (cacheTtl > 0) {
-      const cacheKey = 'lb:similar:' + mbid + ':' + algorithm;
+      const cacheKey = 'lb:v2:similar:' + mbid + ':' + algorithm;
       safeCacheSet(ctx, cacheKey, rows, isNegative ? TTL_NEGATIVE_SEC : cacheTtl);
     }
   }
@@ -937,10 +1617,37 @@ function fetchSimilarArtists(ctx, artistMbids, options) {
     };
   }
 
+  function fetchSingleSeed(singleMbid) {
+    const singleRes = querySimilarArtistsRaw(ctx, [singleMbid], algorithm);
+    if (singleRes.ok && singleRes.status !== 204) {
+      const rawRows = extractLabsRows(singleRes.data);
+      const list = [];
+      for (let r = 0; r < rawRows.length; r += 1) {
+        const normalized = normalizeRow(rawRows[r], singleMbid);
+        if (normalized) {
+          normalized.referenceMbid = singleMbid;
+          list.push(normalized);
+        }
+      }
+      storeSeedRows(singleMbid, list, list.length === 0);
+    } else if (singleRes.status === 204 || singleRes.status === 404) {
+      storeSeedRows(singleMbid, [], true);
+    } else {
+      safeLog(ctx, 'warn', 'Labs similar-artists request failed for ' + singleMbid + ': ' + (singleRes.error || ('HTTP ' + singleRes.status)));
+      perSeedRows.set(singleMbid, []);
+    }
+  }
+
   if (uncachedSeeds.length > 0) {
     const effectiveBatchSize = batchEnabled ? batchSize : 1;
     for (let start = 0; start < uncachedSeeds.length; start += effectiveBatchSize) {
       const chunk = uncachedSeeds.slice(start, start + effectiveBatchSize);
+
+      if (chunk.length === 1) {
+        fetchSingleSeed(chunk[0]);
+        continue;
+      }
+
       const res = querySimilarArtistsRaw(ctx, chunk, algorithm);
 
       if (res.ok && res.status !== 204) {
@@ -950,43 +1657,38 @@ function fetchSimilarArtists(ctx, artistMbids, options) {
           grouped.set(chunk[c], []);
         }
 
+        let ambiguousBatch = false;
         for (let r = 0; r < rawRows.length; r += 1) {
-          const normalized = normalizeRow(rawRows[r], chunk.length === 1 ? chunk[0] : null);
+          const normalized = normalizeRow(rawRows[r], null);
           if (!normalized) {
             continue;
           }
           if (normalized.referenceMbid && grouped.has(normalized.referenceMbid)) {
             grouped.get(normalized.referenceMbid).push(normalized);
           } else {
-            // If Labs omitted reference_mbid, attach to the first seed in this chunk.
-            grouped.get(chunk[0]).push(normalized);
+            // Never attach unattributed batch rows to chunk[0] — fall back to per-MBID GETs.
+            ambiguousBatch = true;
+            break;
           }
         }
 
-        for (let c = 0; c < chunk.length; c += 1) {
-          const seed = chunk[c];
-          const rows = grouped.get(seed) || [];
-          storeSeedRows(seed, rows, rows.length === 0);
+        if (ambiguousBatch) {
+          safeLog(ctx, 'warn', 'Labs similar-artists batch omitted reference_mbid, falling back to per-MBID GETs');
+          for (let c = 0; c < chunk.length; c += 1) {
+            fetchSingleSeed(chunk[c]);
+          }
+        } else {
+          for (let c = 0; c < chunk.length; c += 1) {
+            const seed = chunk[c];
+            const rows = grouped.get(seed) || [];
+            storeSeedRows(seed, rows, rows.length === 0);
+          }
         }
-      } else if (chunk.length > 1 && res.status >= 400 && res.status < 500) {
+      } else if (res.status >= 400 && res.status < 500) {
         // Fallback to per-MBID GET if a batched query was rejected with 4xx.
         safeLog(ctx, 'warn', 'Labs similar-artists batch rejected with HTTP ' + res.status + ', falling back to per-MBID');
         for (let c = 0; c < chunk.length; c += 1) {
-          const singleMbid = chunk[c];
-          const singleRes = querySimilarArtistsRaw(ctx, [singleMbid], algorithm);
-          if (singleRes.ok && singleRes.status !== 204) {
-            const rawRows = extractLabsRows(singleRes.data);
-            const list = [];
-            for (let r = 0; r < rawRows.length; r += 1) {
-              const normalized = normalizeRow(rawRows[r], singleMbid);
-              if (normalized) {
-                list.push(normalized);
-              }
-            }
-            storeSeedRows(singleMbid, list, list.length === 0);
-          } else {
-            storeSeedRows(singleMbid, [], true);
-          }
+          fetchSingleSeed(chunk[c]);
         }
       } else {
         safeLog(ctx, 'warn', 'Labs similar-artists request failed: ' + (res.error || ('HTTP ' + res.status)));
@@ -1067,10 +1769,14 @@ module.exports = {
   LABS_BASE: LABS_BASE,
   DEFAULT_SIMILAR_ALGORITHM: DEFAULT_SIMILAR_ALGORITHM,
   normalizeListen: normalizeListen,
+  parseDeezerArtistIdFromRels: parseDeezerArtistIdFromRels,
   validateUser: validateUser,
   fetchListens: fetchListens,
   fetchTopArtists: fetchTopArtists,
   fetchTopReleaseGroups: fetchTopReleaseGroups,
   fetchCfRecommendations: fetchCfRecommendations,
+  fetchRecordingMetadataBulk: fetchRecordingMetadataBulk,
+  fetchArtistMetadataBulk: fetchArtistMetadataBulk,
+  fetchReleaseGroupMetadataBulk: fetchReleaseGroupMetadataBulk,
   fetchSimilarArtists: fetchSimilarArtists,
 };

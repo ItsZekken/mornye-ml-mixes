@@ -127,7 +127,8 @@ function parseYear(dateStr) {
 }
 
 /**
- * Strips Unicode diacritics (e.g., "Björk" -> "Bjork", "Café" -> "Cafe").
+ * Strips Latin combining diacritics while preserving composed non-Latin scripts
+ * (e.g., "Björk" -> "Bjork", "Reggaetón" -> "Reggaeton", "봄날" -> "봄날", "凛として時雨" -> "凛として時雨").
  *
  * @param {string} str
  * @returns {string}
@@ -135,7 +136,8 @@ function parseYear(dateStr) {
 function stripDiacritics(str) {
   return String(str || '')
     .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
+    .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFC');
 }
 
 /**
@@ -150,6 +152,95 @@ function stripFeat(str) {
     .replace(/\s+(?:feat\.?|ft\.?|featuring)\s+.+$/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const CANONICAL_AMPERSAND_BANDS = new Set([
+  'simon & garfunkel',
+  'hall & oates',
+  'daryl hall & john oates',
+  'belle & sebastian',
+  'iron & wine',
+  'mumford & sons',
+  'earth, wind & fire',
+  'above & beyond',
+  'chase & status',
+  'brooks & dunn',
+  'tegan & sara',
+  'angus & julia stone',
+  'she & him',
+  'kool & the gang',
+  'florence & the machine',
+  'siouxsie & the banshees',
+  'echo & the bunnymen',
+  'crosby, stills & nash',
+  'emerson, lake & palmer',
+  'nick cave & the bad seeds',
+  'bob marley & the wailers',
+  'tom petty & the heartbreakers',
+  'bruce springsteen & the e street band',
+  'sly & the family stone',
+  'gladys knight & the pips',
+  'martha & the vandellas',
+  'huey lewis & the news',
+  'joan jett & the blackhearts',
+  'toots & the maytals',
+  'wisin & yandel',
+  'zion & lennox',
+  'alexis & fido',
+  'jowell & randy',
+  'plan b',
+  'calle 13',
+]);
+
+/**
+ * Extracts the primary artist from a collaboration credit string (handling
+ * `feat.`, `ft.`, `, `, ` x `, ` / `, and ` & `) while preserving canonical
+ * band/duo names like "Simon & Garfunkel", "El Cuarteto de Nos", or
+ * "Bob Marley & The Wailers".
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+function extractPrimaryArtist(raw) {
+  const cleaned = cleanString(stripFeat(raw));
+  if (!cleaned) {
+    return '';
+  }
+
+  const lowerNorm = stripDiacritics(cleaned).toLowerCase().replace(/\s+/g, ' ').trim();
+  if (CANONICAL_AMPERSAND_BANDS.has(lowerNorm)) {
+    return cleaned;
+  }
+
+  // 1. Comma-separated collaborators (preserve "Tyler, The Creator" / "Earth, Wind & Fire")
+  const commaIdx = cleaned.indexOf(',');
+  if (commaIdx > 0) {
+    const afterComma = cleaned.slice(commaIdx + 1).trim();
+    if (!/^the\s+/i.test(afterComma)) {
+      const primary = cleaned.slice(0, commaIdx).trim();
+      if (primary) {
+        return primary;
+      }
+    }
+  }
+
+  // 2. Explicit collaboration cross/slash markers: "Artist A x Artist B", "Artist A / Artist B"
+  const collabMatch = cleaned.match(/^(.+?)\s+(?:[x×]|\/)\s+.+$/i);
+  if (collabMatch && collabMatch[1].trim()) {
+    return collabMatch[1].trim();
+  }
+
+  // 3. Ampersand collaborations ("Bizarrap & Quevedo"), preserving "X & The Y" / "X & Los Y" bands
+  const ampMatch = cleaned.match(/^(.+?)\s+&\s+(.+)$/);
+  if (ampMatch) {
+    const left = ampMatch[1].trim();
+    const right = ampMatch[2].trim();
+    if (left && right && !/^(?:the|his|her|their|los|las|sus|el|la)\s+/i.test(right)) {
+      return left;
+    }
+  }
+
+  return cleaned;
 }
 
 /**
@@ -190,7 +281,8 @@ function stripEditionTags(str) {
 }
 
 /**
- * Case-folds, strips diacritics, and removes punctuation for robust matching.
+ * Case-folds, strips Latin diacritics, and removes punctuation while preserving
+ * all Unicode letters and numbers (Latin, CJK, Hangul, Cyrillic, etc.).
  *
  * @param {string} str
  * @returns {string}
@@ -200,7 +292,7 @@ function normalizeText(str) {
     .toLowerCase()
     .replace(/[\u2018\u2019'`]/g, '')
     .replace(/&/g, ' and ')
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -224,6 +316,17 @@ function normalizeTitle(title) {
  */
 function normalizeArtist(artist) {
   return normalizeText(stripFeat(artist));
+}
+
+function isTokenBoundarySubstring(shorter, longer) {
+  const idx = longer.indexOf(shorter);
+  if (idx === -1) {
+    return false;
+  }
+  const beforeOk = idx === 0 || longer.charAt(idx - 1) === ' ';
+  const endIdx = idx + shorter.length;
+  const afterOk = endIdx === longer.length || longer.charAt(endIdx) === ' ';
+  return beforeOk && afterOk;
 }
 
 /**
@@ -260,9 +363,11 @@ function tokenSimilarity(a, b) {
   const dice = (setA.size + setB.size) > 0 ? (2 * intersection) / (setA.size + setB.size) : 0;
   let score = 0.5 * jaccard + 0.5 * dice;
 
-  if (na.indexOf(nb) !== -1 || nb.indexOf(na) !== -1) {
-    const lenRatio = Math.min(na.length, nb.length) / Math.max(na.length, nb.length);
-    score = Math.max(score, 0.72 + 0.23 * lenRatio);
+  const shorter = na.length <= nb.length ? na : nb;
+  const longer = na.length <= nb.length ? nb : na;
+  if (isTokenBoundarySubstring(shorter, longer)) {
+    const lenRatio = shorter.length / longer.length;
+    score = Math.max(score, 0.50 + 0.45 * lenRatio);
   }
 
   return Math.max(0, Math.min(1, score));
@@ -505,6 +610,10 @@ function normalizeTrack(raw, albumFallback) {
 
   const trackPos = Number(raw.track_position);
   const discNum = Number(raw.disk_number);
+  const rawBpm = Number(raw.bpm);
+  const bpm = Number.isFinite(rawBpm) && rawBpm > 0 ? Math.round(rawBpm * 10) / 10 : null;
+  const rawGain = raw.gain !== undefined && raw.gain !== null && raw.gain !== '' ? Number(raw.gain) : NaN;
+  const gain = Number.isFinite(rawGain) ? rawGain : null;
 
   return {
     deezerId: id,
@@ -522,6 +631,8 @@ function normalizeTrack(raw, albumFallback) {
     durationSec: duration,
     durationMs: duration * 1000,
     isrc: isrc,
+    bpm: bpm,
+    gain: gain,
     trackNumber: Number.isFinite(trackPos) && trackPos > 0 ? Math.floor(trackPos) : null,
     discNumber: Number.isFinite(discNum) && discNum > 0 ? Math.floor(discNum) : null,
     releaseDate: releaseDate,
@@ -566,9 +677,11 @@ function normalizeAlbum(raw, artistFallback) {
     }
   }
 
+  const genreId = parseNumericId(raw.genre_id);
   const releaseDate = cleanString(raw.release_date || '') || null;
   const nbTracks = Number(raw.nb_tracks);
   const durationNum = Number(raw.duration);
+  const fansNum = Number(raw.fans);
 
   return {
     deezerId: id,
@@ -580,8 +693,10 @@ function normalizeAlbum(raw, artistFallback) {
     artistId: artistId,
     releaseDate: releaseDate,
     year: parseYear(releaseDate),
+    genreId: genreId,
     genres: genres,
     genre: genres.length > 0 ? genres[0] : null,
+    fans: Number.isFinite(fansNum) && fansNum >= 0 ? Math.floor(fansNum) : null,
     label: cleanString(raw.label || '') || null,
     trackCount: Number.isFinite(nbTracks) && nbTracks >= 0 ? Math.floor(nbTracks) : null,
     duration: Number.isFinite(durationNum) && durationNum >= 0 ? Math.round(durationNum) : null,
@@ -723,7 +838,7 @@ function getTrackById(ctx, trackId, options) {
   }
 
   const opts = options || {};
-  const cacheKey = 'dz:track:' + id;
+  const cacheKey = 'dz:v2:track:' + id;
   if (!opts.bypassCache) {
     const cached = safeCacheGet(ctx, cacheKey);
     if (cached.hit) {
@@ -769,7 +884,7 @@ function searchTrack(ctx, query, options) {
   const fetchIsrc = opts.fetchIsrc !== false;
   const minScore = Number.isFinite(opts.minScore) ? opts.minScore : 0.45;
   const cacheKey =
-    'dz:search:track:' +
+    'dz:v2:search:track:' +
     normalizeArtist(artist) + '|' +
     normalizeTitle(title) + '|' +
     normalizeTitle(album);
@@ -856,6 +971,15 @@ function searchTrack(ctx, query, options) {
   return result;
 }
 
+/**
+ * Fetches normalized Deezer album details by numeric album ID (`GET /album/{id}`).
+ * Always returns a normalized album object or `null` consistently on both cache hit and miss.
+ *
+ * @param {object} ctx
+ * @param {string|number} albumId
+ * @param {object} [options]
+ * @returns {object|null}
+ */
 function getAlbumById(ctx, albumId, options) {
   const id = parseNumericId(albumId);
   if (!id) {
@@ -863,7 +987,7 @@ function getAlbumById(ctx, albumId, options) {
   }
 
   const opts = options || {};
-  const cacheKey = 'dz:album:' + id;
+  const cacheKey = 'dz:v2:album:' + id;
   if (!opts.bypassCache) {
     const cached = safeCacheGet(ctx, cacheKey);
     if (cached.hit) {
@@ -881,10 +1005,53 @@ function getAlbumById(ctx, albumId, options) {
 
   const normalized = normalizeAlbum(res.data, null);
   if (normalized) {
-    // Also preserve embedded tracks raw count if needed later, without bloating cached object.
     safeCacheSet(ctx, cacheKey, normalized, TTL_ENTITY_SEC);
   }
-  return { album: normalized, rawData: res.data };
+  return normalized;
+}
+
+/**
+ * Fetches Deezer's curated genre taxonomy (`GET /genre`) and returns a `{ [genreId]: name }` map.
+ * Cached for 14 days under `dz:v2:genres`.
+ *
+ * @param {object} ctx
+ * @param {object} [options]
+ * @returns {Object<string, string>}
+ */
+function getGenreMap(ctx, options) {
+  const opts = options || {};
+  const cacheKey = 'dz:v2:genres';
+
+  if (!opts.bypassCache) {
+    const cached = safeCacheGet(ctx, cacheKey);
+    if (cached.hit && cached.value && typeof cached.value === 'object') {
+      return cached.value;
+    }
+  }
+
+  const res = dzHttpGet(ctx, '/genre', { maxRetries: 1 });
+  if (!res.ok || !res.data || !Array.isArray(res.data.data)) {
+    return {};
+  }
+
+  const map = Object.create(null);
+  const rows = res.data.data;
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (!row || typeof row !== 'object') {
+      continue;
+    }
+    const id = parseNumericId(row.id);
+    const name = cleanString(row.name || '');
+    if (id && name) {
+      map[id] = name;
+    }
+  }
+
+  if (Object.keys(map).length > 0) {
+    safeCacheSet(ctx, cacheKey, map, TTL_ENTITY_SEC);
+  }
+  return map;
 }
 
 /**
@@ -907,7 +1074,7 @@ function searchAlbum(ctx, query, options) {
   const opts = options || {};
   const fetchDetails = opts.fetchDetails !== false;
   const minScore = Number.isFinite(opts.minScore) ? opts.minScore : 0.45;
-  const cacheKey = 'dz:search:album:' + normalizeArtist(artist) + '|' + normalizeTitle(title);
+  const cacheKey = 'dz:v2:search:album:' + normalizeArtist(artist) + '|' + normalizeTitle(title);
 
   if (!opts.bypassCache) {
     const cached = safeCacheGet(ctx, cacheKey);
@@ -970,8 +1137,7 @@ function searchAlbum(ctx, query, options) {
 
   // Fetch /album/{id} to obtain release year, genres, and label.
   if (fetchDetails && result.albumId) {
-    const detail = getAlbumById(ctx, result.albumId, opts);
-    const fullAlbum = detail && detail.album ? detail.album : detail;
+    const fullAlbum = getAlbumById(ctx, result.albumId, opts);
     if (fullAlbum && fullAlbum.albumId) {
       result = Object.assign({}, result, fullAlbum, { matchScore: bestScore });
     }
@@ -1037,6 +1203,8 @@ function enrichTracksWithIsrc(ctx, tracks, options) {
     if (full) {
       out.push(Object.assign({}, track, {
         isrc: full.isrc || track.isrc,
+        bpm: full.bpm !== null && full.bpm !== undefined ? full.bpm : track.bpm,
+        gain: full.gain !== null && full.gain !== undefined ? full.gain : track.gain,
         trackNumber: full.trackNumber || track.trackNumber,
         discNumber: full.discNumber || track.discNumber,
         duration: full.duration || track.duration,
@@ -1069,7 +1237,7 @@ function getAlbumTracks(ctx, albumId, options) {
 
   const opts = options || {};
   const resolveIsrcs = Boolean(opts.resolveIsrcs);
-  const cacheKey = 'dz:album_tracks:' + id;
+  const cacheKey = 'dz:v2:album_tracks:' + id;
 
   if (!opts.bypassCache) {
     const cached = safeCacheGet(ctx, cacheKey);
@@ -1092,7 +1260,7 @@ function getAlbumTracks(ctx, albumId, options) {
   if (albumDetailRes.ok && albumDetailRes.data && typeof albumDetailRes.data === 'object') {
     album = normalizeAlbum(albumDetailRes.data, null);
     if (album) {
-      safeCacheSet(ctx, 'dz:album:' + id, album, TTL_ENTITY_SEC);
+      safeCacheSet(ctx, 'dz:v2:album:' + id, album, TTL_ENTITY_SEC);
     }
     if (albumDetailRes.data.tracks && Array.isArray(albumDetailRes.data.tracks.data)) {
       embeddedRawTracks = albumDetailRes.data.tracks.data;
@@ -1152,8 +1320,60 @@ function getAlbumTracks(ctx, albumId, options) {
   return payload;
 }
 
+function searchArtistOnce(ctx, queryName, minScore) {
+  const query = sanitizeQueryValue(stripFeat(queryName));
+  if (!query) {
+    return null;
+  }
+  const res = dzHttpGet(ctx, '/search/artist?q=' + encodeURIComponent(query) + '&limit=8', { maxRetries: 1 });
+  if (!res.ok || !res.data || !Array.isArray(res.data.data)) {
+    return null;
+  }
+
+  const rows = res.data.data;
+  const targetNorm = normalizeArtist(queryName);
+  let best = null;
+  let bestScore = -1;
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const id = parseNumericId(row && row.id);
+    if (!id) {
+      continue;
+    }
+    const name = cleanString(row.name || '');
+    const sim = tokenSimilarity(targetNorm, normalizeArtist(name));
+    const nbFan = Number(row.nb_fan);
+    const fanBonus = Number.isFinite(nbFan) && nbFan > 0
+      ? Math.min(0.03, Math.log10(nbFan + 1) * 0.004)
+      : 0;
+    const score = sim + fanBonus;
+    if (score > bestScore) {
+      bestScore = score;
+      best = {
+        deezerId: id,
+        artistId: id,
+        id: id,
+        name: name,
+        pictureUrl: extractArtistPicture(row),
+        nbAlbum: Number.isFinite(Number(row.nb_album)) ? Number(row.nb_album) : null,
+        nbFan: Number.isFinite(nbFan) ? nbFan : null,
+        link: cleanString(row.link || '') || null,
+        matchScore: Math.min(1, sim),
+      };
+    }
+  }
+
+  if (!best || best.matchScore < minScore) {
+    return null;
+  }
+  return best;
+}
+
 /**
- * Resolves a Deezer artist by name.
+ * Resolves a Deezer artist by name with strict homonym threshold (`minScore = 0.70`).
+ * Tries the full artist string first and falls back to `extractPrimaryArtist` for
+ * collaboration credits like `"Bad Bunny, Jhayco"` or `"Rauw Alejandro x Bizarrap"`.
  *
  * @param {object} ctx
  * @param {string} artistName
@@ -1167,7 +1387,8 @@ function searchArtist(ctx, artistName, options) {
   }
 
   const opts = options || {};
-  const cacheKey = 'dz:search:artist:' + normalizeArtist(cleanName);
+  const minScore = Number.isFinite(opts.minScore) ? opts.minScore : 0.70;
+  const cacheKey = 'dz:v2:search:artist:' + normalizeArtist(cleanName);
   if (!opts.bypassCache) {
     const cached = safeCacheGet(ctx, cacheKey);
     if (cached.hit) {
@@ -1175,44 +1396,15 @@ function searchArtist(ctx, artistName, options) {
     }
   }
 
-  const query = sanitizeQueryValue(stripFeat(cleanName));
-  const res = dzHttpGet(ctx, '/search/artist?q=' + encodeURIComponent(query) + '&limit=8', { maxRetries: 1 });
-  if (!res.ok || !res.data || !Array.isArray(res.data.data)) {
-    return null;
-  }
-
-  const rows = res.data.data;
-  const targetNorm = normalizeArtist(cleanName);
-  let best = null;
-  let bestScore = -1;
-
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    const id = parseNumericId(row && row.id);
-    if (!id) {
-      continue;
-    }
-    const name = cleanString(row.name || '');
-    const sim = tokenSimilarity(targetNorm, normalizeArtist(name));
-    const fanBonus = Number(row.nb_fan) > 10000 ? 0.03 : 0;
-    const score = sim + fanBonus;
-    if (score > bestScore) {
-      bestScore = score;
-      best = {
-        deezerId: id,
-        artistId: id,
-        id: id,
-        name: name,
-        pictureUrl: extractArtistPicture(row),
-        nbAlbum: Number.isFinite(Number(row.nb_album)) ? Number(row.nb_album) : null,
-        nbFan: Number.isFinite(Number(row.nb_fan)) ? Number(row.nb_fan) : null,
-        link: cleanString(row.link || '') || null,
-        matchScore: Math.min(1, sim),
-      };
+  let best = searchArtistOnce(ctx, cleanName, minScore);
+  if (!best) {
+    const primary = extractPrimaryArtist(cleanName);
+    if (primary && normalizeArtist(primary) !== normalizeArtist(cleanName)) {
+      best = searchArtistOnce(ctx, primary, minScore);
     }
   }
 
-  if (!best || best.matchScore < 0.45) {
+  if (!best) {
     safeCacheSet(ctx, cacheKey, null, TTL_NEGATIVE_SEC);
     return null;
   }
@@ -1222,12 +1414,28 @@ function searchArtist(ctx, artistName, options) {
 }
 
 function resolveArtistIdentity(ctx, artistNameOrId, options) {
+  const opts = options || {};
+  const optId = parseNumericId(opts.artistId || opts.deezerArtistId);
+  if (optId) {
+    const optName = typeof artistNameOrId === 'string'
+      ? cleanString(artistNameOrId)
+      : (artistNameOrId && typeof artistNameOrId === 'object'
+        ? cleanString(artistNameOrId.name || artistNameOrId.artistName || artistNameOrId.artist || '')
+        : '');
+    return { artistId: optId, name: optName };
+  }
+
   const directId = parseNumericId(artistNameOrId);
   if (directId) {
     return { artistId: directId, name: '' };
   }
   if (artistNameOrId && typeof artistNameOrId === 'object') {
-    const objId = parseNumericId(artistNameOrId.artistId || artistNameOrId.deezerId || artistNameOrId.id);
+    const objId = parseNumericId(
+      artistNameOrId.artistId ||
+      artistNameOrId.deezerArtistId ||
+      artistNameOrId.deezerId ||
+      artistNameOrId.id
+    );
     const objName = cleanString(artistNameOrId.name || artistNameOrId.artistName || artistNameOrId.artist || '');
     if (objId) {
       return { artistId: objId, name: objName };
@@ -1246,7 +1454,71 @@ function resolveArtistIdentity(ctx, artistNameOrId, options) {
 }
 
 /**
+ * Fetches related artists for an artist by Deezer artist ID or artist name
+ * (`GET /artist/{id}/related`), cached for 7 days under `dz:v2:related:...`.
+ *
+ * @param {object} ctx
+ * @param {string|number|object} artistNameOrId
+ * @param {number} [limit=15]
+ * @param {object} [options]
+ * @returns {Array<object>}
+ */
+function getArtistRelated(ctx, artistNameOrId, limit, options) {
+  const opts = options || {};
+  const identity = resolveArtistIdentity(ctx, artistNameOrId, opts);
+  if (!identity || !identity.artistId) {
+    return [];
+  }
+
+  const parsedLimit = Number(limit);
+  const safeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0
+    ? Math.min(Math.floor(parsedLimit), 50)
+    : 15;
+
+  const cacheKey = 'dz:v2:related:' + identity.artistId + ':' + safeLimit;
+  if (!opts.bypassCache) {
+    const cached = safeCacheGet(ctx, cacheKey);
+    if (cached.hit && Array.isArray(cached.value)) {
+      return cached.value;
+    }
+  }
+
+  const url = '/artist/' + encodeURIComponent(identity.artistId) + '/related?limit=' + safeLimit;
+  const res = dzHttpGet(ctx, url, { maxRetries: 1 });
+  if (!res.ok || !res.data || !Array.isArray(res.data.data)) {
+    return [];
+  }
+
+  const rows = res.data.data;
+  const related = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const id = parseNumericId(row && row.id);
+    const name = cleanString(row && row.name ? row.name : '');
+    if (!id || !name) {
+      continue;
+    }
+    related.push({
+      deezerId: id,
+      artistId: id,
+      id: id,
+      name: name,
+      pictureUrl: extractArtistPicture(row),
+      nbAlbum: Number.isFinite(Number(row.nb_album)) ? Number(row.nb_album) : null,
+      nbFan: Number.isFinite(Number(row.nb_fan)) ? Number(row.nb_fan) : null,
+      link: cleanString(row.link || '') || null,
+      rank: related.length + 1,
+      score: Math.max(0.1, Math.round((1 - i / Math.max(rows.length, 1)) * 1000) / 1000),
+    });
+  }
+
+  safeCacheSet(ctx, cacheKey, related, TTL_SEARCH_SEC);
+  return related;
+}
+
+/**
  * Fetches top tracks for an artist by Deezer artist ID or artist name.
+ * Supports `options.artistId` / `options.deezerArtistId` pass-through to bypass search.
  *
  * @param {object} ctx
  * @param {string|number|object} artistNameOrId
@@ -1266,7 +1538,7 @@ function getArtistTopTracks(ctx, artistNameOrId, limit, options) {
     ? Math.min(Math.floor(parsedLimit), 50)
     : 10;
 
-  const cacheKey = 'dz:artist_top:' + identity.artistId + ':' + safeLimit;
+  const cacheKey = 'dz:v2:artist_top:' + identity.artistId + ':' + safeLimit;
   if (!opts.bypassCache) {
     const cached = safeCacheGet(ctx, cacheKey);
     if (cached.hit && Array.isArray(cached.value)) {
@@ -1299,6 +1571,7 @@ function getArtistTopTracks(ctx, artistNameOrId, limit, options) {
 
 /**
  * Fetches albums for an artist by Deezer artist ID or artist name.
+ * Supports `options.artistId` / `options.deezerArtistId` pass-through to bypass search.
  *
  * @param {object} ctx
  * @param {string|number|object} artistNameOrId
@@ -1318,7 +1591,7 @@ function getArtistAlbums(ctx, artistNameOrId, limit, options) {
     ? Math.min(Math.floor(parsedLimit), 50)
     : 10;
 
-  const cacheKey = 'dz:artist_albums:' + identity.artistId + ':' + safeLimit;
+  const cacheKey = 'dz:v2:artist_albums:' + identity.artistId + ':' + safeLimit;
   let albums = null;
 
   if (!opts.bypassCache) {
@@ -1361,6 +1634,7 @@ module.exports = {
   DEEZER_BASE: DEEZER_BASE,
   stripDiacritics: stripDiacritics,
   stripFeat: stripFeat,
+  extractPrimaryArtist: extractPrimaryArtist,
   stripEditionTags: stripEditionTags,
   normalizeText: normalizeText,
   normalizeTitle: normalizeTitle,
@@ -1371,10 +1645,13 @@ module.exports = {
   searchTrack: searchTrack,
   searchAlbum: searchAlbum,
   searchArtist: searchArtist,
+  getAlbumById: getAlbumById,
   getAlbumTracks: getAlbumTracks,
   getTrackById: getTrackById,
+  getGenreMap: getGenreMap,
   resolveTrackIsrc: resolveTrackIsrc,
   enrichTracksWithIsrc: enrichTracksWithIsrc,
+  getArtistRelated: getArtistRelated,
   getArtistTopTracks: getArtistTopTracks,
   getArtistAlbums: getArtistAlbums,
 };

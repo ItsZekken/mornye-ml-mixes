@@ -7,7 +7,7 @@
  * Pure, synchronous, zero-dependency, ES2020 compatible.
  */
 
-const { cosineSimilarity, normalizeToken } = require('./vectors');
+const { cosineSimilarity, genreSimilarity, norm, normalizeToken } = require('./vectors');
 
 const DEFAULT_SAME_ARTIST_PENALTY = 0.55;
 const DEFAULT_RECENT_ARTIST_PENALTY = 0.15;
@@ -172,7 +172,12 @@ function sequenceTracks(tracks, options) {
     }
   }
 
-  // Pick anchor track: explicit anchorIndex if valid, else highest-scoring track.
+  // Pick anchor track: explicit anchorIndex if valid, else highest-scoring
+  // (optionally blended with centroid similarity so mixes open on a representative track).
+  const anchorCentroid =
+    opts.centroid && typeof opts.centroid === 'object' && norm(opts.centroid) > 0
+      ? opts.centroid
+      : null;
   let anchorIdx = 0;
   if (
     Number.isFinite(opts.anchorIndex) &&
@@ -182,9 +187,12 @@ function sequenceTracks(tracks, options) {
     anchorIdx = Math.floor(opts.anchorIndex);
   } else {
     let bestAnchorScore = -Infinity;
-    for (let i = 0; i < entries.length; i++) {
-      if (entries[i].score > bestAnchorScore) {
-        bestAnchorScore = entries[i].score;
+    for (let i = 0; i < entries.length; i += 1) {
+      const anchorVal = anchorCentroid
+        ? 0.7 * entries[i].normScore + 0.3 * genreSimilarity(entries[i].vector, anchorCentroid)
+        : entries[i].score;
+      if (anchorVal > bestAnchorScore) {
+        bestAnchorScore = anchorVal;
         anchorIdx = i;
       }
     }
@@ -193,14 +201,14 @@ function sequenceTracks(tracks, options) {
   const ordered = [entries[anchorIdx]];
   entries[anchorIdx].used = true;
 
-  for (let step = 1; step < entries.length; step++) {
+  for (let step = 1; step < entries.length; step += 1) {
     const prev = ordered[ordered.length - 1];
     const prev2 = ordered.length >= 2 ? ordered[ordered.length - 2] : null;
 
     let bestIdx = -1;
     let bestTransition = -Infinity;
 
-    for (let i = 0; i < entries.length; i++) {
+    for (let i = 0; i < entries.length; i += 1) {
       const cand = entries[i];
       if (cand.used) {
         continue;
@@ -246,21 +254,67 @@ function sequenceTracks(tracks, options) {
     ordered.push(entries[bestIdx]);
   }
 
+  // Post-pass repair: eliminate any residual back-to-back same-artist pair
+  // (e.g. two remaining tracks of the same artist landing at the tail) when
+  // a non-colliding swap position exists.
+  for (let i = 1; i < ordered.length; i += 1) {
+    const prevKey = ordered[i - 1].artistKey;
+    const curKey = ordered[i].artistKey;
+    if (!prevKey || !curKey || prevKey !== curKey) {
+      continue;
+    }
+    let bestSwap = -1;
+    let bestSimGain = -Infinity;
+    for (let j = 1; j < ordered.length; j += 1) {
+      if (j === i || j === i - 1) {
+        continue;
+      }
+      const candKey = ordered[j].artistKey;
+      if (candKey === prevKey) {
+        continue;
+      }
+      if (i + 1 < ordered.length && ordered[i + 1].artistKey === candKey) {
+        continue;
+      }
+      if (ordered[j - 1].artistKey === curKey) {
+        continue;
+      }
+      if (j + 1 < ordered.length && ordered[j + 1].artistKey === curKey) {
+        continue;
+      }
+      const simAtI = cosineSimilarity(ordered[i - 1].vector, ordered[j].vector);
+      const simAtJ = cosineSimilarity(ordered[j - 1].vector, ordered[i].vector);
+      const gain = simAtI + simAtJ;
+      if (gain > bestSimGain) {
+        bestSimGain = gain;
+        bestSwap = j;
+      }
+    }
+    if (bestSwap !== -1) {
+      const tmp = ordered[i];
+      ordered[i] = ordered[bestSwap];
+      ordered[bestSwap] = tmp;
+    }
+  }
+
   return ordered.map((e) => e.track);
 }
 
 /**
  * Compute transition smoothness metrics for an ordered list of tracks:
- * average adjacent cosine similarity and count of consecutive same-artist pairs.
+ * average adjacent cosine similarity, genre similarity, optional centroid
+ * alignment, and count of consecutive same-artist pairs.
  *
  * @param {Array<Object>} tracks
  * @param {Object} [options]
- * @returns {{ avgSimilarity: number, minSimilarity: number, sameArtistTransitions: number, transitions: number }}
+ * @returns {{ avgSimilarity: number, avgGenreSimilarity: number, avgCentroidSimilarity: number|null, minSimilarity: number, sameArtistTransitions: number, transitions: number }}
  */
 function computeTransitionSmoothness(tracks, options) {
   if (!Array.isArray(tracks) || tracks.length < 2) {
     return {
       avgSimilarity: 0,
+      avgGenreSimilarity: 0,
+      avgCentroidSimilarity: null,
       minSimilarity: 0,
       sameArtistTransitions: 0,
       transitions: 0,
@@ -273,17 +327,26 @@ function computeTransitionSmoothness(tracks, options) {
     typeof opts.vectorExtractor === 'function'
       ? opts.vectorExtractor
       : (t) => (t && t.vector && typeof t.vector === 'object' ? t.vector : {});
+  const centroidVec =
+    opts.centroid && typeof opts.centroid === 'object' && norm(opts.centroid) > 0
+      ? opts.centroid
+      : null;
 
   let sumSim = 0;
+  let sumGenreSim = 0;
   let minSim = Infinity;
   let sameArtistTransitions = 0;
   const transitions = tracks.length - 1;
 
-  for (let i = 0; i < transitions; i++) {
+  for (let i = 0; i < transitions; i += 1) {
     const a = tracks[i];
     const b = tracks[i + 1];
-    const sim = cosineSimilarity(getVector(a), getVector(b));
+    const vecA = getVector(a);
+    const vecB = getVector(b);
+    const sim = cosineSimilarity(vecA, vecB);
+    const gSim = genreSimilarity(vecA, vecB);
     sumSim += sim;
+    sumGenreSim += gSim;
     if (sim < minSim) {
       minSim = sim;
     }
@@ -294,8 +357,19 @@ function computeTransitionSmoothness(tracks, options) {
     }
   }
 
+  let avgCentroidSimilarity = null;
+  if (centroidVec) {
+    let sumC = 0;
+    for (let i = 0; i < tracks.length; i += 1) {
+      sumC += genreSimilarity(getVector(tracks[i]), centroidVec);
+    }
+    avgCentroidSimilarity = sumC / tracks.length;
+  }
+
   return {
     avgSimilarity: sumSim / transitions,
+    avgGenreSimilarity: sumGenreSim / transitions,
+    avgCentroidSimilarity,
     minSimilarity: Number.isFinite(minSim) ? minSim : 0,
     sameArtistTransitions,
     transitions,

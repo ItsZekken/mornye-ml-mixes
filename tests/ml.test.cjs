@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
+const taxonomy = require('../src/ml/taxonomy');
 const vectors = require('../src/ml/vectors');
 const sessions = require('../src/ml/sessions');
 const kmeans = require('../src/ml/kmeans');
@@ -361,7 +362,7 @@ test('kmeans: sphericalKMeans handles edge cases (k > n, 0-norm vectors, empty i
   assert.equal(knRes.clusters.length, 2);
   assert.notEqual(knRes.assignments.a, knRes.assignments.b);
 
-  // Mixed 0-norm and valid vectors
+  // Mixed 0-norm and valid vectors: 0-norm item must be excluded as outlier (-1), NEVER dumped into Cluster 0
   const mixedRes = kmeans.sphericalKMeans(
     [
       { id: 'v1', vector: { rock: 1 } },
@@ -372,10 +373,11 @@ test('kmeans: sphericalKMeans handles edge cases (k > n, 0-norm vectors, empty i
     { seed: 7 }
   );
   assert.equal(mixedRes.clusters.length, 2);
-  assert.equal(typeof mixedRes.assignments.zero, 'number');
+  assert.equal(mixedRes.assignments.zero, -1);
+  assert.ok(mixedRes.outliers.includes('zero'));
   assert.ok(Number.isFinite(mixedRes.inertia));
 
-  // All 0-norm vectors
+  // All 0-norm vectors: produce 0 clusters and list all items as outliers
   const allZeroRes = kmeans.sphericalKMeans(
     [
       { id: 'z1', vector: {} },
@@ -383,8 +385,10 @@ test('kmeans: sphericalKMeans handles edge cases (k > n, 0-norm vectors, empty i
     ],
     3
   );
-  assert.equal(allZeroRes.clusters.length, 1);
-  assert.equal(allZeroRes.clusters[0].size, 2);
+  assert.equal(allZeroRes.clusters.length, 0);
+  assert.deepEqual(new Set(allZeroRes.outliers), new Set(['z1', 'z2']));
+  assert.equal(allZeroRes.assignments.z1, -1);
+  assert.equal(allZeroRes.assignments.z2, -1);
   assert.equal(allZeroRes.inertia, 0);
 });
 
@@ -428,9 +432,9 @@ test('kmeans: nameClusters produces discriminative TF-IDF titles and guarantees 
 // 4. scorer.js
 // ============================================================================
 
-test('scorer: scoreCandidate verifies exact hybrid formula alpha*cos + beta*cf + gamma*time + delta*co - eta*fatigue', () => {
+test('scorer: scoreCandidate verifies content-gated hybrid formula and bounded fatigue', () => {
   const weights = {
-    alpha: 0.4,
+    alpha: 0.5,
     beta: 0.25,
     gamma: 0.15,
     delta: 0.2,
@@ -447,6 +451,7 @@ test('scorer: scoreCandidate verifies exact hybrid formula alpha*cos + beta*cf +
   const context = {
     centroid: { rock: 1 },
     circadianVector: { indie: 1 },
+    useCircadian: true,
   };
 
   const res = scorer.scoreCandidate(candidate, context, weights);
@@ -456,8 +461,21 @@ test('scorer: scoreCandidate verifies exact hybrid formula alpha*cos + beta*cf +
   assertClose(res.components.cooccurrence, 0.5, 1e-12);
   assertClose(res.components.fatigue, 0.2, 1e-12);
 
-  const expected = 0.4 * 0.6 + 0.25 * 0.7 + 0.15 * 0.8 + 0.2 * 0.5 - 0.35 * 0.2;
-  assertClose(res.score, expected, 1e-12);
+  const gate = Math.pow(0.6, 0.75);
+  assertClose(res.components.contentGate, gate, 1e-12);
+  const expectedGated =
+    0.5 * 0.6 + gate * (0.25 * 0.7 + 0.15 * 0.8 + 0.2 * 0.5) - 0.35 * 0.2;
+  assertClose(res.score, expectedGated, 1e-12);
+
+  // Off-genre candidate (content === 0) gets contentGate === 0 so cf/time/cooccurrence add ZERO
+  const offGenre = scorer.scoreCandidate(
+    { id: 'off', vector: { jazz: 1 }, cfScore: 1.0, timeScore: 1.0, cooccurrenceScore: 1.0, fatigue: 0 },
+    context,
+    weights
+  );
+  assert.equal(offGenre.components.content, 0);
+  assert.equal(offGenre.components.contentGate, 0);
+  assert.equal(offGenre.score, 0);
 
   // Also test PPMI co-occurrence and fatigue lookup through context
   const ppmi = { 'art-1': { 'seed-a': 2.0 } };
@@ -607,4 +625,739 @@ test('sequencer: improves cosine transition smoothness vs alternating dissimilar
     0,
     'Sequencer should avoid back-to-back same artist when alternatives exist'
   );
+});
+
+// ============================================================================
+// 7. taxonomy.js — Canonicalization, Stopwords, Macro Families, Scripts & Formatting
+// ============================================================================
+
+test('taxonomy: canonicalizeTag strips diacritics, unifies synonyms, and drops junk/demonyms/decades', () => {
+  assert.equal(taxonomy.canonicalizeTag('Reggaetón'), 'reggaeton');
+  assert.equal(taxonomy.canonicalizeTag('Reguetón'), 'reggaeton');
+  assert.equal(taxonomy.canonicalizeTag('Latin Trap'), 'trap latino');
+  assert.equal(taxonomy.canonicalizeTag('Trap en Español'), 'trap latino');
+  assert.equal(taxonomy.canonicalizeTag('Música Urbana'), 'urbano latino');
+  assert.equal(taxonomy.canonicalizeTag('Latin Urban'), 'urbano latino');
+  assert.equal(taxonomy.canonicalizeTag('Hip Hop'), 'hip-hop');
+  assert.equal(taxonomy.canonicalizeTag('R&B'), 'rnb');
+  assert.equal(taxonomy.canonicalizeTag('Japanese Rock'), 'j-rock');
+  assert.equal(taxonomy.canonicalizeTag('Korean Pop'), 'k-pop');
+  assert.equal(taxonomy.canonicalizeTag('Japanese Pop'), 'j-pop');
+  assert.equal(taxonomy.canonicalizeTag('Rock en Español'), 'rock en espanol');
+  assert.equal(taxonomy.canonicalizeTag('Spanish Rock'), 'rock en espanol');
+  assert.equal(taxonomy.canonicalizeTag('Alt-Rock'), 'alternative rock');
+  assert.equal(taxonomy.canonicalizeTag('Synth-Pop'), 'synthpop');
+  assert.equal(taxonomy.canonicalizeTag('Dembow'), 'dembow');
+
+  // Folksonomy junk, decades, nationalities/demonyms must return null
+  const junk = [
+    'seen live',
+    'favorites',
+    'spotify',
+    'male vocalists',
+    'female vocalists',
+    'albums i own',
+    'under 2000 listeners',
+    'awesome',
+    'love',
+    'best',
+    'grammy',
+    'official',
+    'fixme',
+    '2008 universal fire victim',
+    '90s',
+    '00s',
+    '2020s',
+    '1994',
+    'puerto rican',
+    'colombian',
+    'japanese',
+    'korean',
+    'british',
+    'american',
+    'uruguayan',
+    'mexican',
+    'argentine',
+    'spanish',
+    'latin',
+    'all',
+  ];
+  for (const bad of junk) {
+    assert.equal(taxonomy.canonicalizeTag(bad), null, `Expected junk tag "${bad}" to be dropped`);
+  }
+});
+
+test('taxonomy: macro families stay sharp across distinct scenes and sanitizeWeightedTags applies provenance + umbrella dampening', () => {
+  assert.deepEqual(taxonomy.getMacroGenres('reggaeton'), ['latin_urbano']);
+  assert.deepEqual(taxonomy.getMacroGenres('trap latino'), ['latin_urbano']);
+  assert.deepEqual(taxonomy.getMacroGenres('dembow'), ['latin_urbano']);
+  assert.deepEqual(taxonomy.getMacroGenres('j-rock'), ['j_rock']);
+  assert.deepEqual(taxonomy.getMacroGenres('k-pop'), ['k_pop']);
+  assert.deepEqual(taxonomy.getMacroGenres('rock en espanol'), ['rock_latino']);
+  assert.deepEqual(taxonomy.getMacroGenres('rock uruguayo'), ['rock_latino']);
+  assert.deepEqual(taxonomy.getMacroGenres('alternative rock'), ['alt_indie_rock']);
+
+  // Verify broad umbrella check
+  assert.equal(taxonomy.isBroadUmbrellaTag('pop'), true);
+  assert.equal(taxonomy.isBroadUmbrellaTag('rock'), true);
+  assert.equal(taxonomy.isBroadUmbrellaTag('reggaeton'), false);
+  assert.equal(taxonomy.isBroadUmbrellaTag('k-pop'), false);
+
+  // Provenance weighting + folksonomy count<2 rejection + umbrella dampening
+  const res = taxonomy.sanitizeWeightedTags([
+    { name: 'Reggaetón', count: 10, isGenre: true },
+    { name: 'Pop', count: 10, isGenre: true }, // broad umbrella -> 0.3x dampened
+    { name: 'some random user note', count: 1, isGenre: false }, // dropped (count < 2 & unknown)
+    { name: 'Trap Latino', count: 1, isGenre: false }, // kept at 0.35x because known genre
+    { name: 'seen live', count: 50, isGenre: false }, // dropped (stopword)
+    { name: 'All', source: 'deezer' }, // dropped
+  ]);
+
+  assert.equal(res.hasSpecificGenre, true);
+  const byName = Object.fromEntries(res.tags.map((t) => [t.name, t]));
+  assert.ok(byName.reggaeton && byName.reggaeton.isGenre === true);
+  assert.ok(byName['trap latino'], 'Known subgenre folksonomy tag must be preserved');
+  assert.equal(byName['some random user note'], undefined);
+  assert.equal(byName['seen live'], undefined);
+  assert.ok(
+    byName.reggaeton.weight > byName.pop.weight * 3,
+    'Specific genre must strongly outweigh dampened umbrella pop'
+  );
+  assert.ok(res.macros.some((m) => m.name === 'latin_urbano'));
+
+  // Script detection & display formatting
+  assert.equal(taxonomy.detectScript('凛として時雨'), 'ja');
+  assert.equal(taxonomy.detectScript('봄날'), 'ko');
+  assert.equal(taxonomy.detectScript('Bad Bunny'), 'latin');
+  assert.equal(taxonomy.detectScript('Кино'), 'cyrillic');
+  assert.equal(taxonomy.formatDisplayTag('trap latino'), 'Trap Latino');
+  assert.equal(taxonomy.formatDisplayTag('rock en espanol'), 'Rock en Español');
+  assert.equal(taxonomy.formatDisplayTag('j-rock'), 'J-Rock');
+  assert.equal(taxonomy.formatDisplayTag('k-pop'), 'K-Pop');
+  assert.equal(taxonomy.formatDisplayTag('rnb'), 'R&B');
+  assert.equal(taxonomy.formatDisplayTag('hip-hop'), 'Hip-Hop');
+});
+
+// ============================================================================
+// 8. Upgraded vectors.js — Block Normalization, genreSimilarity, blendVectors
+// ============================================================================
+
+test('vectors: buildEntityFeatureDoc & buildBlockNormalizedVectors isolate genres, reject era-only/empty docs, and keep Unicode safe', () => {
+  assert.equal(vectors.normalizeToken('凛として時雨'), '凛として時雨');
+  assert.equal(vectors.normalizeToken('봄날'), '봄날');
+  assert.equal(vectors.normalizeToken('Reggaetón'), 'reggaeton');
+
+  // Era-only / junk-only entities MUST return empty {} (never decade-only or co:self)
+  const eraOnlyDoc = vectors.buildEntityFeatureDoc({
+    tags: ['seen live', 'puerto rican', 'favorites'],
+    releaseYear: 1994,
+    coArtists: { other: 5.0 },
+  });
+  assert.deepEqual(eraOnlyDoc, {});
+
+  // Real entities: Bad Bunny vs Feid vs El Alfa (dembow) vs BTS vs Radiohead vs TK vs Cuarteto de Nos
+  const rawDocs = [
+    {
+      id: 'bad_bunny',
+      tokens: vectors.buildEntityFeatureDoc({
+        genres: ['Reggaetón', 'Trap Latino', 'Pop'],
+        releaseYear: 2022,
+        coArtists: { bts: 4.0, radiohead: 4.0 }, // MUST be excluded by default!
+      }),
+    },
+    {
+      id: 'feid',
+      tokens: vectors.buildEntityFeatureDoc({
+        genres: ['Reggaeton', 'Urbano Latino'],
+        releaseYear: 2023,
+      }),
+    },
+    {
+      id: 'el_alfa',
+      tokens: vectors.buildEntityFeatureDoc({
+        genres: ['Dembow'],
+        releaseYear: 2021,
+      }),
+    },
+    {
+      id: 'bts',
+      tokens: vectors.buildEntityFeatureDoc({
+        genres: ['K-Pop', 'Pop'],
+        releaseYear: 2020,
+        textForScript: '방탄소년단',
+      }),
+    },
+    {
+      id: 'radiohead',
+      tokens: vectors.buildEntityFeatureDoc({
+        genres: ['Alternative Rock', 'Art Rock', 'Rock'],
+        releaseYear: 2007,
+      }),
+    },
+    {
+      id: 'tk',
+      tokens: vectors.buildEntityFeatureDoc({
+        genres: ['J-Rock', 'Post-Hardcore', 'Math Rock'],
+        releaseYear: 2014,
+        textForScript: '凛として時雨',
+      }),
+    },
+    {
+      id: 'cuarteto',
+      tokens: vectors.buildEntityFeatureDoc({
+        genres: ['Rock en Español', 'Rock Uruguayo', 'Rock'],
+        releaseYear: 2012,
+      }),
+    },
+    {
+      id: 'untagged',
+      tokens: {},
+    },
+  ];
+
+  // Confirm co:* tokens were NOT injected into bad_bunny
+  assert.equal(
+    Object.keys(rawDocs[0].tokens).some((k) => k.startsWith('co:')),
+    false,
+    'co:* session tokens must not pollute content vectors by default'
+  );
+
+  const { vectors: vecs } = vectors.buildBlockNormalizedVectors(rawDocs);
+  assert.deepEqual(vecs.untagged, {});
+  assertClose(vectors.norm(vecs.bad_bunny), 1, 1e-9);
+
+  // Within-family similarities are strong
+  const bbFeid = vectors.genreSimilarity(vecs.bad_bunny, vecs.feid);
+  const bbAlfa = vectors.genreSimilarity(vecs.bad_bunny, vecs.el_alfa);
+  assert.ok(bbFeid > 0.55, `Bad Bunny <-> Feid genreSimilarity should be > 0.55, got ${bbFeid}`);
+  assert.ok(bbAlfa >= 0.28, `Bad Bunny <-> El Alfa (same macro latin_urbano) should bridge >= 0.28, got ${bbAlfa}`);
+
+  // Cross-genre similarities are tiny (< 0.10) even when sharing "pop"/"rock" umbrellas or 2020s era
+  const bbBts = vectors.genreSimilarity(vecs.bad_bunny, vecs.bts);
+  const bbRadiohead = vectors.genreSimilarity(vecs.bad_bunny, vecs.radiohead);
+  const bbTk = vectors.genreSimilarity(vecs.bad_bunny, vecs.tk);
+  const bbCuarteto = vectors.genreSimilarity(vecs.bad_bunny, vecs.cuarteto);
+  assert.ok(bbBts < 0.1, `Bad Bunny <-> BTS must be < 0.10, got ${bbBts}`);
+  assert.equal(bbRadiohead, 0);
+  assert.equal(bbTk, 0);
+  assert.equal(bbCuarteto, 0);
+
+  // blendVectors combines non-empty weighted vectors and skips empty ones
+  const blended = vectors.blendVectors([
+    { vec: vecs.bad_bunny, weight: 0.7 },
+    { vec: vecs.feid, weight: 0.3 },
+    { vec: {}, weight: 1.0 },
+  ]);
+  assertClose(vectors.norm(blended), 1, 1e-9);
+  assert.ok(vectors.genreSimilarity(blended, vecs.bad_bunny) > vectors.genreSimilarity(blended, vecs.feid));
+});
+
+// ============================================================================
+// 9. Upgraded sessions.js — Windowed & Content-Gated PPMI + Track Signature Fatigue
+// ============================================================================
+
+test('sessions: windowed distance-decayed PPMI and content gating block eclectic cross-genre session leakage', () => {
+  const { vectors: vecs } = vectors.buildBlockNormalizedVectors([
+    { id: 'Bad Bunny', tokens: vectors.buildEntityFeatureDoc({ genres: ['Reggaeton', 'Trap Latino'] }) },
+    { id: 'Feid', tokens: vectors.buildEntityFeatureDoc({ genres: ['Reggaeton', 'Urbano Latino'] }) },
+    { id: 'BTS', tokens: vectors.buildEntityFeatureDoc({ genres: ['K-Pop'] }) },
+    { id: 'Radiohead', tokens: vectors.buildEntityFeatureDoc({ genres: ['Alternative Rock', 'Art Rock'] }) },
+    { id: 'TK', tokens: vectors.buildEntityFeatureDoc({ genres: ['J-Rock'] }) },
+    { id: 'Cuarteto', tokens: vectors.buildEntityFeatureDoc({ genres: ['Rock en Español', 'Rock Uruguayo'] }) },
+  ]);
+
+  // Eclectic user shuffles all genres in the same sessions repeatedly
+  const eclecticSession = [
+    { artistName: 'Bad Bunny' },
+    { artistName: 'Feid' },
+    { artistName: 'BTS' },
+    { artistName: 'Radiohead' },
+    { artistName: 'TK' },
+    { artistName: 'Cuarteto' },
+  ];
+  const repeatedSessions = [eclecticSession, eclecticSession, eclecticSession, eclecticSession];
+
+  // Windowed PPMI prevents distant ends of the session (Bad Bunny <-> Cuarteto, dist=5) from linking
+  const windowed = sessions.buildPpmiMatrix(repeatedSessions, null, {
+    windowSize: 2,
+    minCount: 2,
+    shift: 0.2,
+  });
+  assert.equal((windowed['Bad Bunny'] && windowed['Bad Bunny'].Cuarteto) || 0, 0);
+
+  // Content-gated PPMI zeroes EVEN ADJACENT cross-genre edges (Feid <-> BTS) while preserving Bad Bunny <-> Feid
+  const gated = sessions.buildPpmiMatrix(repeatedSessions, null, {
+    windowSize: 3,
+    minCount: 2,
+    shift: 0,
+    entityVectors: vecs,
+    minContentSimilarity: 0.15,
+  });
+  assert.ok(gated['Bad Bunny'] && gated['Bad Bunny'].Feid > 0, 'Same-genre session pair must survive gating');
+  assert.equal((gated['Bad Bunny'] && gated['Bad Bunny'].BTS) || 0, 0, 'Cross-genre Bad Bunny <-> BTS must be zeroed');
+  assert.equal((gated.Feid && gated.Feid.BTS) || 0, 0, 'Adjacent cross-genre Feid <-> BTS must be zeroed');
+  assert.equal((gated.BTS && gated.BTS.Radiohead) || 0, 0, 'Adjacent cross-genre BTS <-> Radiohead must be zeroed');
+
+  // filterPpmiByContent also cleans an already-built ungated PPMI matrix
+  const cleaned = sessions.filterPpmiByContent(windowed, vecs, 0.15);
+  assert.equal((cleaned.Feid && cleaned.Feid.BTS) || 0, 0);
+});
+
+test('sessions & scorer: trackSigs aligns ListenBrainz play fatigue with Deezer-expanded track IDs', () => {
+  const now = 1700000000;
+  const listens = [
+    { recordingMbid: 'mb-rec-1', artistName: 'Bad Bunny', trackName: 'Tití Me Preguntó', listenedAt: now - 300 },
+    { recordingMbid: 'mb-rec-1', artistName: 'Bad Bunny', trackName: 'Tití Me Preguntó', listenedAt: now - 600 },
+    { recordingMbid: 'mb-rec-1', artistName: 'Bad Bunny', trackName: 'Tití Me Preguntó', listenedAt: now - 900 },
+    { recordingMbid: 'mb-rec-1', artistName: 'Bad Bunny', trackName: 'Tití Me Preguntó', listenedAt: now - 1200 },
+  ];
+  const fatigue = sessions.computeFatigueScores(listens, now, 7);
+  // Deezer track has a completely different trackKey ("track:dz:99999") and no accents
+  const deezerTrack = {
+    id: 'track:dz:99999',
+    trackKey: 'track:dz:99999',
+    artists: 'Bad Bunny',
+    name: 'Titi Me Pregunto',
+    vector: { 'genre:reggaeton': 1 },
+  };
+  const res = scorer.scoreCandidate(deezerTrack, {
+    centroid: { 'genre:reggaeton': 1 },
+    fatigueScores: fatigue,
+  });
+  assert.ok(res.components.fatigue > 0.7, `Expected trackSig fallback fatigue > 0.7, got ${res.components.fatigue}`);
+});
+
+// ============================================================================
+// 10. Adversarial Bug-Report Regression Suite
+//     ("90s Reggaeton & Trap Latino" containing TK, Radiohead, Cuarteto de Nos, BTS)
+// ============================================================================
+
+test('adversarial: eclectic 5-genre library + k=4 + 90s solo birth years + cross-genre sessions + exploration=0.85 produces 100% pure mixes & honest eras', () => {
+  // Artists mirroring the exact user bug report:
+  // - 4 Latin Urbano artists (born 1991-1994 -> previously mislabeled "90s" via MB beginYear!, actual albums 2020-2024)
+  // - 3 UK Alt-Rock artists (Radiohead, Thom Yorke, Portishead)
+  // - 3 J-Rock artists (TK from Ling Tosite Sigure, Ling Tosite Sigure, Asian Kung-Fu Generation)
+  // - 3 Uruguayan / Latin Rock artists (El Cuarteto de Nos, Soda Stereo, Babasónicos)
+  // - 3 K-Pop artists (BTS, BLACKPINK, Stray Kids) -> 5th genre with k=4!
+  // - 2 completely untagged artists (zero-norm vectors)
+  const artists = [
+    // Group A: Reggaeton & Trap Latino (2020s releases; artists born in 1991-1994!)
+    { id: 'bad_bunny', name: 'Bad Bunny', group: 'urbano', genres: ['Reggaetón', 'Trap Latino', 'Urbano Latino', 'Pop'], releaseYear: 2022, weight: 45 },
+    { id: 'feid', name: 'Feid', group: 'urbano', genres: ['Reggaeton', 'Urbano Latino', 'Trap Latino'], releaseYear: 2023, weight: 32 },
+    { id: 'rauw', name: 'Rauw Alejandro', group: 'urbano', genres: ['Reggaeton', 'Urbano Latino', 'Latin R&B'], releaseYear: 2021, weight: 28 },
+    { id: 'karol_g', name: 'Karol G', group: 'urbano', genres: ['Reggaeton', 'Urbano Latino', 'Pop'], releaseYear: 2023, weight: 24 },
+    // Group B: UK Alt-Rock (1990s-2000s)
+    { id: 'radiohead', name: 'Radiohead', group: 'alt_rock', genres: ['Alternative Rock', 'Art Rock', 'Experimental Rock', 'Rock'], releaseYear: 1997, weight: 30 },
+    { id: 'thom_yorke', name: 'Thom Yorke', group: 'alt_rock', genres: ['Art Rock', 'Alternative Rock', 'Glitch'], releaseYear: 2006, weight: 18 },
+    { id: 'muse', name: 'Muse', group: 'alt_rock', genres: ['Alternative Rock', 'Art Rock', 'Progressive Rock'], releaseYear: 2003, weight: 16 },
+    // Group C: J-Rock (2010s)
+    { id: 'tk', name: 'TK from Ling Tosite Sigure', group: 'j_rock', genres: ['J-Rock', 'Post-Hardcore', 'Math Rock'], releaseYear: 2014, weight: 25, textForScript: '凛として時雨' },
+    { id: 'lts', name: 'Ling Tosite Sigure', group: 'j_rock', genres: ['J-Rock', 'Post-Hardcore', 'Math Rock'], releaseYear: 2013, weight: 19, textForScript: '凛として時雨' },
+    { id: 'akfg', name: 'ASIAN KUNG-FU GENERATION', group: 'j_rock', genres: ['J-Rock', 'Anime Rock', 'Japanese Alternative'], releaseYear: 2012, weight: 14 },
+    // Group D: Rock en Español / Uruguayan Rock (2000s-2010s)
+    { id: 'cuarteto', name: 'El Cuarteto de Nos', group: 'rock_latino', genres: ['Rock en Español', 'Rock Uruguayo', 'Latin Alternative', 'Rock'], releaseYear: 2012, weight: 22 },
+    { id: 'soda', name: 'Soda Stereo', group: 'rock_latino', genres: ['Rock en Español', 'Rock Argentino', 'Latin Alternative'], releaseYear: 1990, weight: 17 },
+    { id: 'babasonicos', name: 'Babasónicos', group: 'rock_latino', genres: ['Rock en Español', 'Rock Argentino', 'Latin Alternative'], releaseYear: 2008, weight: 13 },
+    // Group E: K-Pop (5th distinct genre while k=4!)
+    { id: 'bts', name: 'BTS', group: 'k_pop', genres: ['K-Pop', 'Pop', 'K-Hip-Hop'], releaseYear: 2020, weight: 12, textForScript: '방탄소년단' },
+    { id: 'blackpink', name: 'BLACKPINK', group: 'k_pop', genres: ['K-Pop', 'Pop', 'Dance-Pop'], releaseYear: 2020, weight: 9 },
+    { id: 'stray_kids', name: 'Stray Kids', group: 'k_pop', genres: ['K-Pop', 'K-Hip-Hop'], releaseYear: 2022, weight: 8 },
+    // Untagged / junk-only artists
+    { id: 'untagged_1', name: 'Local Indie Demo', group: 'untagged', genres: ['seen live', 'favorites', 'puerto rican'], releaseYear: 1995, weight: 10 },
+    { id: 'untagged_2', name: 'Unknown Artist', group: 'untagged', genres: [], releaseYear: null, weight: 6 },
+  ];
+
+  // 1. Build clean block-normalized feature vectors
+  const featureDocs = [];
+  const entityTags = {};
+  const entityYears = {};
+  for (const a of artists) {
+    const doc = vectors.buildEntityFeatureDoc({
+      genres: a.genres,
+      releaseYear: a.releaseYear,
+      textForScript: a.textForScript,
+    });
+    featureDocs.push({ id: a.id, tokens: doc });
+    entityTags[a.id] = a.genres;
+    if (a.releaseYear) {
+      entityYears[a.id] = a.releaseYear;
+    }
+  }
+  const { vectors: entityVecs, df: globalDf } = vectors.buildBlockNormalizedVectors(featureDocs);
+
+  // Untagged / junk-only artists MUST produce empty vectors
+  assert.deepEqual(entityVecs.untagged_1, {});
+  assert.deepEqual(entityVecs.untagged_2, {});
+
+  // 2. Build eclectic cross-genre sessions & content-gated PPMI
+  const eclecticSessions = [];
+  for (let s = 0; s < 5; s += 1) {
+    eclecticSessions.push([
+      { artistKey: 'bad_bunny' },
+      { artistKey: 'bts' },
+      { artistKey: 'radiohead' },
+      { artistKey: 'tk' },
+      { artistKey: 'cuarteto' },
+      { artistKey: 'feid' },
+      { artistKey: 'rauw' },
+    ]);
+  }
+  const artistPpmi = sessions.buildPpmiMatrix(eclecticSessions, (l) => l.artistKey, {
+    windowSize: 3,
+    minCount: 2,
+    entityVectors: entityVecs,
+    minContentSimilarity: 0.15,
+  });
+
+  // Verify eclectic cross-genre PPMI edges were eliminated
+  assert.equal((artistPpmi.bad_bunny && artistPpmi.bad_bunny.bts) || 0, 0);
+  assert.equal((artistPpmi.bad_bunny && artistPpmi.bad_bunny.radiohead) || 0, 0);
+  assert.equal((artistPpmi.bad_bunny && artistPpmi.bad_bunny.tk) || 0, 0);
+  assert.equal((artistPpmi.bad_bunny && artistPpmi.bad_bunny.cuarteto) || 0, 0);
+
+  // 3. Adaptive outlier-rejecting spherical k-means with k=4 (fewer than 5 true genres!)
+  const km = kmeans.sphericalKMeans(
+    artists.map((a) => ({ id: a.id, vector: entityVecs[a.id], weight: a.weight })),
+    4,
+    { seed: 42, restarts: 5, compressWeights: true, minAssignSimilarity: 0.3 }
+  );
+
+  assert.equal(km.clusters.length, 4);
+  // Untagged artists MUST be outliers (-1), NEVER in Cluster 0
+  assert.equal(km.assignments.untagged_1, -1);
+  assert.equal(km.assignments.untagged_2, -1);
+  assert.ok(km.outliers.includes('untagged_1'));
+  assert.ok(km.outliers.includes('untagged_2'));
+
+  // Every cluster MUST be 100% single-genre pure (zero cross-genre merging despite 5 genres > k=4!)
+  const groupById = Object.fromEntries(artists.map((a) => [a.id, a.group]));
+  for (const cl of km.clusters) {
+    const groupsInCluster = new Set(cl.itemIds.map((id) => groupById[id]));
+    assert.equal(
+      groupsInCluster.size,
+      1,
+      `Cluster ${cl.index} mixed incompatible groups: ${Array.from(groupsInCluster).join(', ')} (${cl.itemIds.join(', ')})`
+    );
+    assert.ok(cl.coherence >= 0.5, `Expected high cluster coherence >= 0.5, got ${cl.coherence}`);
+  }
+
+  // 4. Name clusters & verify "Reggaeton & Trap Latino" NEVER gets a "90s" (or needless "2020s") prefix
+  const named = kmeans.nameClusters(km.clusters, entityTags, globalDf, {
+    entityYears,
+    topTagCount: 4,
+  });
+  const urbanoClusterIdx = km.clusters.findIndex((cl) => cl.itemIds.includes('bad_bunny'));
+  assert.ok(urbanoClusterIdx !== -1, 'Urbano cluster must be surfaced in top 4');
+  const urbanoTitle = named[urbanoClusterIdx].title;
+  assert.ok(
+    !urbanoTitle.includes('90s') && !urbanoTitle.includes('2020s'),
+    `Urbano mix must not carry bogus "90s" or redundant "2020s" prefix, got "${urbanoTitle}"`
+  );
+  assert.ok(
+    /reggaeton|trap latino|urbano latino/i.test(urbanoTitle),
+    `Expected urbano genre label in title, got "${urbanoTitle}"`
+  );
+
+  // 5. Build global track candidate pool (including high-CF off-genre tracks, fatigued Bad Bunny tracks, & untagged CF recs)
+  const allCandidates = [];
+  for (const a of artists) {
+    for (let t = 1; t <= 3; t += 1) {
+      allCandidates.push({
+        id: `${a.id}_t${t}`,
+        trackKey: `${a.id}_t${t}`,
+        artistKey: a.id,
+        artists: a.name,
+        name: `${a.name} Track ${t}`,
+        album: `${a.name} Album`,
+        group: a.group,
+        genres: a.genres,
+        releaseYear: a.releaseYear,
+        vector: entityVecs[a.id],
+        // Deliberately give off-genre & untagged tracks MAXIMUM CF score (1.0) to stress-test purity gate!
+        cfScore: a.group === 'urbano' ? 0.25 : 1.0,
+        // Deliberately heavily fatigue Bad Bunny tracks!
+        fatigue: a.id === 'bad_bunny' ? 0.95 : 0.0,
+      });
+    }
+  }
+
+  // Circadian vector strongly biased toward Radiohead + BTS (simulating afternoon listening)
+  const circadianVec = vectors.centroid([entityVecs.radiohead, entityVecs.bts], [1, 1]);
+
+  // 6. Score -> MMR (at extreme explorationWeight = 0.85!) -> Sequence -> Track-verified naming for EVERY cluster
+  const usedTitles = new Set();
+  for (let cIdx = 0; cIdx < km.clusters.length; cIdx += 1) {
+    const cl = km.clusters[cIdx];
+    const clusterGroup = groupById[cl.itemIds[0]];
+
+    const scored = scorer.scoreCandidatesForCluster(allCandidates, cl.centroid, {
+      explorationWeight: 0.85,
+      circadianVector: circadianVec, // MUST be ignored because useCircadian defaults to false
+      ppmiMatrix: artistPpmi,
+      seedKeys: cl.itemIds,
+      minContentSimilarity: 0.3,
+    });
+
+    const reranked = mmr.mmrRerank(scored, {
+      explorationWeight: 0.85,
+      limit: 22, // Larger than cluster track count — MUST NOT backfill with off-genre tracks!
+      maxPerArtist: 2,
+      anchorVector: cl.centroid,
+      minAnchorSimilarity: 0.3,
+    });
+
+    const sequenced = sequencer.sequenceTracks(reranked, { centroid: cl.centroid });
+    assert.ok(sequenced.length > 0, `Cluster ${cIdx} should have coherent tracks`);
+
+    // HARD PURITY ASSERTIONS:
+    for (const trk of sequenced) {
+      assert.equal(
+        trk.group,
+        clusterGroup,
+        `Off-genre contamination! "${trk.artists}" (${trk.group}) leaked into ${clusterGroup} mix "${named[cIdx].title}"`
+      );
+      const gSim = vectors.genreSimilarity(trk.vector, cl.centroid);
+      assert.ok(
+        gSim >= 0.3,
+        `Track "${trk.name}" had genreSimilarity ${gSim} < 0.30 in cluster ${cIdx}`
+      );
+    }
+
+    // Track-verified naming
+    const verifiedName = kmeans.nameMixFromTracks(sequenced, named[cIdx].title, usedTitles);
+    if (clusterGroup === 'urbano') {
+      assert.ok(!verifiedName.title.includes('90s'), `Track-verified title must not say 90s: "${verifiedName.title}"`);
+      // Specifically assert none of the reported off-genre artists appear
+      const mixArtists = new Set(sequenced.map((t) => t.artists));
+      assert.equal(mixArtists.has('Radiohead'), false);
+      assert.equal(mixArtists.has('TK from Ling Tosite Sigure'), false);
+      assert.equal(mixArtists.has('El Cuarteto de Nos'), false);
+      assert.equal(mixArtists.has('BTS'), false);
+      // Confirm fatigued Bad Bunny still stayed in the mix rather than being displaced by off-genre tracks
+      assert.equal(mixArtists.has('Bad Bunny'), true);
+    }
+
+    const smoothness = sequencer.computeTransitionSmoothness(sequenced, { centroid: cl.centroid });
+    assert.ok(
+      smoothness.avgGenreSimilarity >= 0.45,
+      `Expected smooth transitions >= 0.45 in ${clusterGroup} mix, got ${smoothness.avgGenreSimilarity}`
+    );
+    assert.equal(smoothness.sameArtistTransitions, 0);
+  }
+});
+
+test('kmeans: strict era naming requires >=60% coverage, >=70% decade share, IQR <= 10y, and suppresses needless 2020s', () => {
+  // 1. Low coverage (only 1 of 4 artists has a year) -> NO decade prefix
+  const lowCov = kmeans.nameClusters(
+    [{ index: 0, items: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }, { id: 'a4' }] }],
+    {
+      a1: ['shoegaze', 'dream pop'],
+      a2: ['shoegaze', 'dream pop'],
+      a3: ['shoegaze', 'dream pop'],
+      a4: ['shoegaze', 'dream pop'],
+    },
+    null,
+    { entityYears: { a1: 1993 } }
+  );
+  assert.equal(lowCov[0].decade, null);
+  assert.ok(!lowCov[0].title.includes('90s'));
+
+  // 2. Wide year spread (IQR > 10y: 1992, 1994, 2022, 2023) -> NO decade prefix
+  const wideSpread = kmeans.nameClusters(
+    [{ index: 0, items: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }, { id: 'a4' }] }],
+    {
+      a1: ['reggaeton'],
+      a2: ['reggaeton'],
+      a3: ['reggaeton'],
+      a4: ['reggaeton'],
+    },
+    null,
+    { entityYears: { a1: 1992, a2: 1994, a3: 2022, a4: 2023 } }
+  );
+  assert.equal(wideSpread[0].decade, null);
+
+  // 3. Genuine 1990s retro cluster (1991, 1993, 1994, 1996) -> gets "90s" prefix
+  const retro = kmeans.nameClusters(
+    [{ index: 0, items: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }, { id: 'a4' }] }],
+    {
+      a1: ['shoegaze', 'dream pop'],
+      a2: ['shoegaze', 'dream pop'],
+      a3: ['shoegaze', 'noise pop'],
+      a4: ['shoegaze', 'dream pop'],
+    },
+    null,
+    { entityYears: { a1: 1991, a2: 1993, a3: 1994, a4: 1996 } }
+  );
+  assert.equal(retro[0].decade, '90s');
+  assert.ok(retro[0].title.startsWith('90s '));
+
+  // 4. Modern 2020s cluster alone -> suppresses redundant "2020s" prefix
+  const modern = kmeans.nameClusters(
+    [{ index: 0, items: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }] }],
+    {
+      a1: ['reggaeton', 'trap latino'],
+      a2: ['reggaeton', 'trap latino'],
+      a3: ['reggaeton', 'urbano latino'],
+    },
+    null,
+    { entityYears: { a1: 2021, a2: 2022, a3: 2024 } }
+  );
+  assert.equal(modern[0].decade, null);
+  assert.ok(!modern[0].title.includes('2020s'));
+
+  // 5. Parent-child redundancy deduplication: "Alternative Rock" + "Rock" must NOT produce "Alternative Rock & Rock"
+  const dedup = kmeans.nameClusters(
+    [{ index: 0, items: [{ id: 'r1' }, { id: 'r2' }] }],
+    {
+      r1: ['alternative rock', 'rock'],
+      r2: ['alternative rock', 'rock'],
+    }
+  );
+  assert.ok(
+    !dedup[0].title.toLowerCase().includes('alternative rock & rock'),
+    `Redundant parent/child title produced: "${dedup[0].title}"`
+  );
+});
+
+test('mmr: anchorVector guard and clamped lambda prevent orthogonal outliers from winning at high explorationWeight', () => {
+  const anchor = { 'genre:reggaeton': 0.7, 'genre:trap latino': 0.5, 'macro:latin_urbano': 0.5 };
+  const candidates = [
+    { id: 'u1', artist: 'Bad Bunny', score: 0.9, vector: { 'genre:reggaeton': 0.72, 'genre:trap latino': 0.48, 'macro:latin_urbano': 0.5 } },
+    { id: 'u2', artist: 'Feid', score: 0.85, vector: { 'genre:reggaeton': 0.65, 'genre:urbano latino': 0.55, 'macro:latin_urbano': 0.52 } },
+    { id: 'u3', artist: 'Rauw', score: 0.8, vector: { 'genre:reggaeton': 0.6, 'genre:latin rnb': 0.6, 'macro:latin_urbano': 0.52 } },
+    { id: 'outlier_jrock', artist: 'TK', score: 0.7, vector: { 'genre:j-rock': 0.8, 'macro:j_rock': 0.6 } },
+    { id: 'outlier_kpop', artist: 'BTS', score: 0.75, vector: { 'genre:k-pop': 0.8, 'macro:k_pop': 0.6 } },
+  ];
+
+  // resolveMmrLambda stays >= 0.55 even at explorationWeight = 0.95
+  assert.ok(mmr.resolveMmrLambda({ explorationWeight: 0.95 }) >= 0.55);
+
+  const selected = mmr.mmrRerank(candidates, {
+    explorationWeight: 0.9,
+    limit: 5,
+    anchorVector: anchor,
+    minAnchorSimilarity: 0.3,
+  });
+
+  const ids = selected.map((c) => c.id);
+  assert.equal(ids.length, 3);
+  assert.equal(ids[0], 'u1');
+  assert.deepEqual(new Set(ids), new Set(['u1', 'u2', 'u3']));
+  assert.equal(ids.includes('outlier_jrock'), false);
+  assert.equal(ids.includes('outlier_kpop'), false);
+});
+
+test('taxonomy & vectors: cross-scene umbrella dampening keeps all 5 real-world noisy artists strictly < 0.25 while same-scene pairs stay >= 0.50', () => {
+  assert.equal(taxonomy.canonicalizeTag('boy band'), null);
+  assert.equal(taxonomy.canonicalizeTag('girl group'), null);
+
+  // 1. Raw 5-artist noisy tag matrix
+  const rawArtists = [
+    { id: 'bad_bunny', tags: ['reggaeton', 'trap latino', 'pop', 'latin', 'hip hop', 'seen live', 'puerto rican'] },
+    { id: 'bts', tags: ['k-pop', 'pop', 'hip hop', 'electronic', 'dance pop', 'korean', 'boy band'] },
+    { id: 'radiohead', tags: ['alternative rock', 'art rock', 'electronic', 'rock', 'british', 'seen live'] },
+    { id: 'cuarteto', tags: ['rock en español', 'alternative rock', 'pop rock', 'rock', 'latin', 'uruguayan'] },
+    { id: 'tk', tags: ['j-rock', 'post-hardcore', 'math rock', 'alternative rock', 'rock', 'japanese'] },
+  ];
+  const rawDocs = rawArtists.map((a) => ({
+    id: a.id,
+    tokens: vectors.buildEntityFeatureDoc({ genres: a.tags }),
+  }));
+  const { vectors: rawVecs } = vectors.buildBlockNormalizedVectors(rawDocs);
+
+  for (let i = 0; i < rawArtists.length; i += 1) {
+    for (let j = i + 1; j < rawArtists.length; j += 1) {
+      const a = rawArtists[i].id;
+      const b = rawArtists[j].id;
+      const sim = vectors.genreSimilarity(rawVecs[a], rawVecs[b]);
+      assert.ok(sim < 0.25, `Raw noisy ${a} <-> ${b} must be < 0.25, got ${sim}`);
+    }
+  }
+
+  // 2. 16-artist MB-count corpus with skewed counts (e.g. alternative rock count > rock en español on Cuarteto)
+  const mbArtists = [
+    { id: 'bad_bunny', tags: [{ name: 'reggaeton', count: 25, isGenre: true }, { name: 'trap latino', count: 18, isGenre: true }, { name: 'pop', count: 15, isGenre: true }, { name: 'hip hop', count: 10, isGenre: true }] },
+    { id: 'feid', tags: [{ name: 'reggaeton', count: 18, isGenre: true }, { name: 'urbano latino', count: 12, isGenre: true }] },
+    { id: 'mora', tags: [{ name: 'Reggaeton', source: 'deezer' }] },
+    { id: 'bts', tags: [{ name: 'k-pop', count: 30, isGenre: true }, { name: 'pop', count: 25, isGenre: true }, { name: 'hip hop', count: 15, isGenre: true }, { name: 'electronic', count: 10, isGenre: true }, { name: 'dance pop', count: 18, isGenre: true }, { name: 'boy band', count: 20, isGenre: false }] },
+    { id: 'blackpink', tags: [{ name: 'k-pop', count: 28, isGenre: true }, { name: 'pop', count: 20, isGenre: true }, { name: 'dance-pop', count: 16, isGenre: true }, { name: 'girl group', count: 18, isGenre: false }] },
+    { id: 'radiohead', tags: [{ name: 'alternative rock', count: 40, isGenre: true }, { name: 'art rock', count: 30, isGenre: true }, { name: 'electronic', count: 20, isGenre: true }, { name: 'rock', count: 35, isGenre: true }] },
+    { id: 'thom_yorke', tags: [{ name: 'art rock', count: 22, isGenre: true }, { name: 'alternative rock', count: 18, isGenre: true }, { name: 'electronic', count: 20, isGenre: true }] },
+    { id: 'cuarteto', tags: [{ name: 'rock en español', count: 12, isGenre: true }, { name: 'alternative rock', count: 20, isGenre: true }, { name: 'pop rock', count: 15, isGenre: true }, { name: 'rock', count: 22, isGenre: true }] },
+    { id: 'soda', tags: [{ name: 'rock en español', count: 25, isGenre: true }, { name: 'rock argentino', count: 18, isGenre: true }, { name: 'alternative rock', count: 14, isGenre: true }] },
+    { id: 'tk', tags: [{ name: 'j-rock', count: 15, isGenre: true }, { name: 'post-hardcore', count: 14, isGenre: true }, { name: 'math rock', count: 14, isGenre: true }, { name: 'alternative rock', count: 16, isGenre: true }, { name: 'rock', count: 18, isGenre: true }] },
+    { id: 'lts', tags: [{ name: 'j-rock', count: 18, isGenre: true }, { name: 'post-hardcore', count: 15, isGenre: true }, { name: 'math rock', count: 14, isGenre: true }] },
+    { id: 'akfg', tags: [{ name: 'j-rock', count: 22, isGenre: true }, { name: 'anime rock', count: 10, isGenre: true }, { name: 'alternative rock', count: 18, isGenre: true }] },
+  ];
+  const mbDocs = mbArtists.map((a) => ({
+    id: a.id,
+    tokens: vectors.buildEntityFeatureDoc({ tags: a.tags }),
+  }));
+  const { vectors: mbVecs } = vectors.buildBlockNormalizedVectors(mbDocs);
+
+  // Off-diagonal cross-scene pairs must all stay strictly < 0.25
+  for (const [a, b] of [
+    ['radiohead', 'cuarteto'],
+    ['radiohead', 'tk'],
+    ['bad_bunny', 'bts'],
+    ['cuarteto', 'tk'],
+    ['bts', 'radiohead'],
+  ]) {
+    const sim = vectors.genreSimilarity(mbVecs[a], mbVecs[b]);
+    assert.ok(sim < 0.25, `MB-count cross-scene ${a} <-> ${b} must be < 0.25, got ${sim}`);
+  }
+
+  // Same-scene pairs must stay strong (>= 0.50)
+  for (const [a, b] of [
+    ['bad_bunny', 'feid'],
+    ['bad_bunny', 'mora'],
+    ['cuarteto', 'soda'],
+    ['tk', 'lts'],
+    ['tk', 'akfg'],
+    ['radiohead', 'thom_yorke'],
+    ['bts', 'blackpink'],
+  ]) {
+    const sim = vectors.genreSimilarity(mbVecs[a], mbVecs[b]);
+    assert.ok(sim >= 0.5, `MB-count same-scene ${a} <-> ${b} must be >= 0.50, got ${sim}`);
+  }
+});
+
+test('kmeans: adaptive guarded merge reunites same-genre sub-clusters on 4-genre 13-artist corpus without splitting Urbano or dropping Electronic', () => {
+  const corpus = [
+    { id: 'bad_bunny', g: 'urbano', w: 40, tags: ['reggaeton', 'trap latino', 'pop'] },
+    { id: 'rauw', g: 'urbano', w: 30, tags: ['reggaeton', 'trap latino'] },
+    { id: 'feid', g: 'urbano', w: 28, tags: ['reggaeton', 'urbano latino'] },
+    { id: 'mora', g: 'urbano', w: 20, tags: [{ name: 'Reggaeton', source: 'deezer' }] },
+    { id: 'miles', g: 'jazz', w: 25, tags: ['jazz', 'modal jazz', 'cool jazz'] },
+    { id: 'evans', g: 'jazz', w: 22, tags: ['jazz', 'cool jazz', 'piano jazz'] },
+    { id: 'coltrane', g: 'jazz', w: 20, tags: ['jazz', 'modal jazz', 'hard bop'] },
+    { id: 'aphex', g: 'electronic', w: 18, tags: ['idm', 'ambient techno', 'braindance'] },
+    { id: 'boc', g: 'electronic', w: 17, tags: ['idm', 'ambient techno', 'downtempo'] },
+    { id: 'autechre', g: 'electronic', w: 15, tags: ['idm', 'glitch', 'ambient techno'] },
+    { id: 'tk', g: 'jrock', w: 24, tags: ['j-rock', 'post-hardcore', 'math rock', 'alternative rock'] },
+    { id: 'lts', g: 'jrock', w: 20, tags: ['j-rock', 'post-hardcore', 'math rock'] },
+    { id: 'akg', g: 'jrock', w: 16, tags: ['j-rock', 'anime rock', 'alternative rock'] },
+  ];
+  const docs = corpus.map((a) => ({
+    id: a.id,
+    tokens: vectors.buildEntityFeatureDoc({ tags: a.tags }),
+  }));
+  const { vectors: vecs } = vectors.buildBlockNormalizedVectors(docs);
+  const res = kmeans.sphericalKMeans(
+    corpus.map((a) => ({ id: a.id, vector: vecs[a.id], weight: a.w })),
+    4,
+    { adaptive: true, useGenreSimilarity: true, seed: 42 }
+  );
+
+  assert.equal(res.clusters.length, 4);
+  assert.deepEqual(res.outliers, []);
+
+  const groupById = Object.fromEntries(corpus.map((a) => [a.id, a.g]));
+  const seenGroups = new Set();
+  for (const cl of res.clusters) {
+    const groups = new Set(cl.itemIds.map((id) => groupById[id]));
+    assert.equal(groups.size, 1, `Cluster mixed genres: ${cl.itemIds.join(', ')}`);
+    seenGroups.add(Array.from(groups)[0]);
+  }
+  assert.deepEqual(seenGroups, new Set(['urbano', 'jazz', 'electronic', 'jrock']));
 });

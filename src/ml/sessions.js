@@ -7,10 +7,13 @@
  * Pure, synchronous, zero-dependency, ES2020 compatible.
  */
 
-const { addScaled, l2Normalize } = require('./vectors');
+const { addScaled, l2Normalize, genreSimilarity, normalizeToken } = require('./vectors');
 
 const DEFAULT_DECAY_LAMBDA = 0.035;
 const DEFAULT_SESSION_GAP_SECONDS = 1800;
+const DEFAULT_PPMI_WINDOW_SIZE = 3;
+const DEFAULT_PPMI_SHIFT = 0.5;
+const DEFAULT_PPMI_MIN_CONTENT_SIM = 0.15;
 const SECONDS_PER_DAY = 86400;
 const TIME_SLOTS = ['morning', 'afternoon', 'evening', 'late_night'];
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -309,18 +312,24 @@ function segmentSessions(listens, gapSeconds) {
  * Build a sparse Positive Pointwise Mutual Information (PPMI) co-occurrence
  * matrix from listening sessions for artists, albums, or arbitrary entities.
  *
- * Uses Context Distribution Smoothing (CDS, Levy et al. 2015) with exponent
- * `contextSmoothing` (default 0.75) and minimum pair count safeguard to prevent
- * rare-item PMI inflation.
+ * Uses a distance-decayed sliding window (default windowSize=3, weight 1/dist;
+ * pass `windowSize: null` explicitly for whole-session co-occurrence),
+ * Context Distribution Smoothing (CDS, Levy et al. 2015) with exponent
+ * `contextSmoothing` (default 0.75), SPPMI shift (default 0.5), minimum pair
+ * count safeguard, and optional genre-similarity content gating to prevent
+ * eclectic cross-genre listening sessions from linking unrelated artists.
  *
  * @param {Array<Array<Object>>} sessions
  * @param {function(Object): (string|Array<string>|null)} [keyExtractor]
  * @param {Object} [options]
- * @param {number} [options.minCount=2] - Minimum co-occurrence count for a pair
+ * @param {number} [options.minCount=2] - Minimum weighted co-occurrence count for a pair
  * @param {number} [options.contextSmoothing=0.75] - CDS exponent alpha in (0, 1]
- * @param {number} [options.shift=0] - SPPMI shift subtracted before clamping at 0
- * @param {number|null} [options.windowSize=null] - Optional sliding window; null = whole session
+ * @param {number} [options.shift=0.5] - SPPMI shift subtracted before clamping at 0
+ * @param {number|null} [options.windowSize=3] - Sliding window size; pass null for whole-session
+ * @param {boolean} [options.distanceDecay=true] - Weight window pairs by 1 / stepDistance
  * @param {number} [options.maxNeighbors=30] - Max retained neighbors per entity
+ * @param {Object|Map|null} [options.entityVectors] - Optional vectors for genre content gating
+ * @param {number} [options.minContentSimilarity=0.15] - Minimum genreSimilarity to keep a PPMI edge
  * @returns {Object<string, Object<string, number>>} Sparse PPMI matrix
  */
 function buildPpmiMatrix(sessions, keyExtractor, options) {
@@ -330,26 +339,38 @@ function buildPpmiMatrix(sessions, keyExtractor, options) {
   const extract = typeof keyExtractor === 'function' ? keyExtractor : defaultArtistKey;
   const opts = options && typeof options === 'object' ? options : {};
   const minCount =
-    Number.isFinite(opts.minCount) && opts.minCount >= 1 ? Math.floor(opts.minCount) : 2;
+    Number.isFinite(opts.minCount) && opts.minCount >= 1 ? opts.minCount : 2;
   const cdsAlpha =
     Number.isFinite(opts.contextSmoothing) && opts.contextSmoothing > 0 && opts.contextSmoothing <= 1
       ? opts.contextSmoothing
       : 0.75;
-  const shift = Number.isFinite(opts.shift) && opts.shift >= 0 ? opts.shift : 0;
+  const shift =
+    opts.shift !== undefined && Number.isFinite(opts.shift) && opts.shift >= 0
+      ? opts.shift
+      : DEFAULT_PPMI_SHIFT;
   const windowSize =
-    Number.isFinite(opts.windowSize) && opts.windowSize >= 1
+    opts.windowSize === null
+      ? null
+      : Number.isFinite(opts.windowSize) && opts.windowSize >= 1
       ? Math.floor(opts.windowSize)
-      : null;
+      : DEFAULT_PPMI_WINDOW_SIZE;
+  const useDistanceDecay = opts.distanceDecay !== false;
   const maxNeighbors =
     Number.isFinite(opts.maxNeighbors) && opts.maxNeighbors >= 1
       ? Math.floor(opts.maxNeighbors)
       : 30;
+  const entityVectors = opts.entityVectors || null;
+  const minContentSimilarity =
+    Number.isFinite(opts.minContentSimilarity) && opts.minContentSimilarity >= 0
+      ? opts.minContentSimilarity
+      : DEFAULT_PPMI_MIN_CONTENT_SIM;
 
   const pairCounts = {};
   const entityTotals = {};
   let totalPairs = 0;
 
-  function incrementPair(a, b) {
+  function incrementPair(a, b, weight) {
+    const w = Number.isFinite(weight) && weight > 0 ? weight : 1;
     if (a === b || !isSafeKey(a) || !isSafeKey(b)) {
       return;
     }
@@ -359,11 +380,11 @@ function buildPpmiMatrix(sessions, keyExtractor, options) {
     if (!Object.prototype.hasOwnProperty.call(pairCounts, b)) {
       pairCounts[b] = {};
     }
-    pairCounts[a][b] = (Object.prototype.hasOwnProperty.call(pairCounts[a], b) ? pairCounts[a][b] : 0) + 1;
-    pairCounts[b][a] = (Object.prototype.hasOwnProperty.call(pairCounts[b], a) ? pairCounts[b][a] : 0) + 1;
-    entityTotals[a] = (Object.prototype.hasOwnProperty.call(entityTotals, a) ? entityTotals[a] : 0) + 1;
-    entityTotals[b] = (Object.prototype.hasOwnProperty.call(entityTotals, b) ? entityTotals[b] : 0) + 1;
-    totalPairs += 2;
+    pairCounts[a][b] = (Object.prototype.hasOwnProperty.call(pairCounts[a], b) ? pairCounts[a][b] : 0) + w;
+    pairCounts[b][a] = (Object.prototype.hasOwnProperty.call(pairCounts[b], a) ? pairCounts[b][a] : 0) + w;
+    entityTotals[a] = (Object.prototype.hasOwnProperty.call(entityTotals, a) ? entityTotals[a] : 0) + w;
+    entityTotals[b] = (Object.prototype.hasOwnProperty.call(entityTotals, b) ? entityTotals[b] : 0) + w;
+    totalPairs += 2 * w;
   }
 
   function extractKeys(listen) {
@@ -397,7 +418,7 @@ function buildPpmiMatrix(sessions, keyExtractor, options) {
     }
 
     if (windowSize === null) {
-      // Unique entities appearing in the session co-occur once per session.
+      // Explicit whole-session mode: unique entities appearing in session co-occur once.
       const uniqueSet = new Set();
       for (let i = 0; i < listens.length; i++) {
         const ks = extractKeys(listens[i]);
@@ -408,11 +429,11 @@ function buildPpmiMatrix(sessions, keyExtractor, options) {
       const uniqueKeys = Array.from(uniqueSet);
       for (let i = 0; i < uniqueKeys.length; i++) {
         for (let j = i + 1; j < uniqueKeys.length; j++) {
-          incrementPair(uniqueKeys[i], uniqueKeys[j]);
+          incrementPair(uniqueKeys[i], uniqueKeys[j], 1);
         }
       }
     } else {
-      // Sliding window over ordered sequence of listens in session.
+      // Distance-decayed sliding window over ordered sequence of listens in session.
       const seq = [];
       for (let i = 0; i < listens.length; i++) {
         const ks = extractKeys(listens[i]);
@@ -422,8 +443,9 @@ function buildPpmiMatrix(sessions, keyExtractor, options) {
       }
       for (let i = 0; i < seq.length; i++) {
         const end = Math.min(seq.length - 1, i + windowSize);
-        const seenInWindow = new Set();
+        const bestDistForPair = Object.create(null);
         for (let j = i + 1; j <= end; j++) {
+          const dist = j - i;
           for (let aIdx = 0; aIdx < seq[i].length; aIdx++) {
             for (let bIdx = 0; bIdx < seq[j].length; bIdx++) {
               const ka = seq[i][aIdx];
@@ -432,12 +454,21 @@ function buildPpmiMatrix(sessions, keyExtractor, options) {
                 continue;
               }
               const pairId = ka < kb ? ka + '\0' + kb : kb + '\0' + ka;
-              if (!seenInWindow.has(pairId)) {
-                seenInWindow.add(pairId);
-                incrementPair(ka, kb);
+              if (bestDistForPair[pairId] === undefined || dist < bestDistForPair[pairId]) {
+                bestDistForPair[pairId] = dist;
               }
             }
           }
+        }
+        const pairIds = Object.keys(bestDistForPair);
+        for (let p = 0; p < pairIds.length; p++) {
+          const pid = pairIds[p];
+          const sep = pid.indexOf('\0');
+          const ka = pid.slice(0, sep);
+          const kb = pid.slice(sep + 1);
+          const dist = bestDistForPair[pid];
+          const w = useDistanceDecay ? 1 / dist : 1;
+          incrementPair(ka, kb, w);
         }
       }
     }
@@ -471,6 +502,11 @@ function buildPpmiMatrix(sessions, keyExtractor, options) {
       continue;
     }
 
+    const vecU = entityVectors ? lookupVector(entityVectors, u) : null;
+    if (entityVectors && (!vecU || Object.keys(vecU).length === 0)) {
+      continue;
+    }
+
     const scored = [];
     const neighborKeys = Object.keys(neighbors);
     for (let j = 0; j < neighborKeys.length; j++) {
@@ -478,6 +514,15 @@ function buildPpmiMatrix(sessions, keyExtractor, options) {
       const cuv = neighbors[v];
       if (cuv < minCount) {
         continue;
+      }
+      if (entityVectors) {
+        const vecV = lookupVector(entityVectors, v);
+        if (!vecV || Object.keys(vecV).length === 0) {
+          continue;
+        }
+        if (genreSimilarity(vecU, vecV) < minContentSimilarity) {
+          continue;
+        }
       }
       const denom = cu * smoothedTotals[v];
       if (denom <= 0) {
@@ -513,6 +558,62 @@ function buildPpmiMatrix(sessions, keyExtractor, options) {
   }
 
   return ppmi;
+}
+
+/**
+ * Filter an existing sparse PPMI matrix by musical content similarity,
+ * removing edges between entities whose `genreSimilarity` is below
+ * `minContentSimilarity` (or lacking feature vectors).
+ *
+ * @param {Object<string, Object<string, number>>} ppmiMatrix
+ * @param {Object|Map} entityVectors
+ * @param {number} [minContentSimilarity=0.15]
+ * @returns {Object<string, Object<string, number>>}
+ */
+function filterPpmiByContent(ppmiMatrix, entityVectors, minContentSimilarity) {
+  if (!ppmiMatrix || typeof ppmiMatrix !== 'object' || !entityVectors) {
+    return {};
+  }
+  const threshold =
+    Number.isFinite(minContentSimilarity) && minContentSimilarity >= 0
+      ? minContentSimilarity
+      : DEFAULT_PPMI_MIN_CONTENT_SIM;
+
+  const filtered = {};
+  const keys = Object.keys(ppmiMatrix);
+  for (let i = 0; i < keys.length; i++) {
+    const u = keys[i];
+    const row = ppmiMatrix[u];
+    if (!row || typeof row !== 'object') {
+      continue;
+    }
+    const vecU = lookupVector(entityVectors, u);
+    if (!vecU || Object.keys(vecU).length === 0) {
+      continue;
+    }
+    const outRow = {};
+    let kept = 0;
+    const nKeys = Object.keys(row);
+    for (let j = 0; j < nKeys.length; j++) {
+      const v = nKeys[j];
+      const val = row[v];
+      if (!Number.isFinite(val) || val <= 0) {
+        continue;
+      }
+      const vecV = lookupVector(entityVectors, v);
+      if (!vecV || Object.keys(vecV).length === 0) {
+        continue;
+      }
+      if (genreSimilarity(vecU, vecV) >= threshold) {
+        outRow[v] = val;
+        kept += 1;
+      }
+    }
+    if (kept > 0) {
+      filtered[u] = outRow;
+    }
+  }
+  return filtered;
 }
 
 /**
@@ -841,8 +942,48 @@ function computeAlbumAffinity(sessions, options) {
 }
 
 /**
+ * Build a canonical normalized `artist::title` signature key for cross-provider
+ * track fatigue alignment (e.g. aligning ListenBrainz plays with Deezer tracks).
+ * @param {Object} item
+ * @returns {string|null}
+ */
+function buildTrackSignatureKey(item) {
+  if (!item || typeof item !== 'object') {
+    return null;
+  }
+  const rawArtist =
+    item.artistName ||
+    item.artist_name ||
+    item.artist ||
+    (Array.isArray(item.artists) && item.artists.length > 0
+      ? item.artists[0]
+      : typeof item.artists === 'string'
+      ? item.artists.split(',')[0]
+      : '');
+  const rawTitle =
+    item.trackName || item.track_name || item.track || item.title || item.name || '';
+  if (typeof rawArtist !== 'string' || typeof rawTitle !== 'string') {
+    return null;
+  }
+  const cleanArtist = normalizeToken(
+    rawArtist.replace(/\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]/gi, ' ')
+  );
+  const cleanTitle = normalizeToken(
+    rawTitle
+      .replace(/\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]/gi, ' ')
+      .replace(/\s*[\(\[]\s*(?:\d{4}\s+)?remaster(?:ed)?[^\)\]]*[\)\]]/gi, ' ')
+  );
+  if (!cleanArtist || !cleanTitle) {
+    return null;
+  }
+  const sig = cleanArtist + '::' + cleanTitle;
+  return isSafeKey(sig) ? sig : null;
+}
+
+/**
  * Compute recency saturation / fatigue penalties p_fatigue in [0, 1] for tracks,
- * albums, and artists played heavily within the recent `windowDays` window.
+ * track signatures (`artist::title`), albums, and artists played heavily within
+ * the recent `windowDays` window.
  *
  * Recent plays decay exponentially across the window (half-life = windowDays / 2)
  * and saturate smoothly via `1 - exp(-weightedCount / scale)`.
@@ -857,10 +998,10 @@ function computeAlbumAffinity(sessions, options) {
  * @param {function(Object): (string|null)} [options.trackKeyExtractor]
  * @param {function(Object): (string|null)} [options.albumKeyExtractor]
  * @param {function(Object): (string|null)} [options.artistKeyExtractor]
- * @returns {{ tracks: Object<string, number>, albums: Object<string, number>, artists: Object<string, number> }}
+ * @returns {{ tracks: Object<string, number>, trackSigs: Object<string, number>, albums: Object<string, number>, artists: Object<string, number> }}
  */
 function computeFatigueScores(listens, nowTs, windowDays, options) {
-  const empty = { tracks: {}, albums: {}, artists: {} };
+  const empty = { tracks: {}, trackSigs: {}, albums: {}, artists: {} };
   if (!Array.isArray(listens) || listens.length === 0) {
     return empty;
   }
@@ -902,6 +1043,7 @@ function computeFatigueScores(listens, nowTs, windowDays, options) {
   const decayRate = Math.LN2 / halfLifeDays;
 
   const trackWeight = {};
+  const trackSigWeight = {};
   const albumWeight = {};
   const artistWeight = {};
 
@@ -928,6 +1070,13 @@ function computeFatigueScores(listens, nowTs, windowDays, options) {
     if (tk && isSafeKey(tk)) {
       trackWeight[tk] =
         (Object.prototype.hasOwnProperty.call(trackWeight, tk) ? trackWeight[tk] : 0) +
+        recencyWeight;
+    }
+
+    const tsig = buildTrackSignatureKey(listen);
+    if (tsig) {
+      trackSigWeight[tsig] =
+        (Object.prototype.hasOwnProperty.call(trackSigWeight, tsig) ? trackSigWeight[tsig] : 0) +
         recencyWeight;
     }
 
@@ -959,6 +1108,7 @@ function computeFatigueScores(listens, nowTs, windowDays, options) {
 
   return {
     tracks: saturateMap(trackWeight, trackScale),
+    trackSigs: saturateMap(trackSigWeight, trackScale),
     albums: saturateMap(albumWeight, albumScale),
     artists: saturateMap(artistWeight, artistScale),
   };
@@ -967,14 +1117,19 @@ function computeFatigueScores(listens, nowTs, windowDays, options) {
 module.exports = {
   DEFAULT_DECAY_LAMBDA,
   DEFAULT_SESSION_GAP_SECONDS,
+  DEFAULT_PPMI_WINDOW_SIZE,
+  DEFAULT_PPMI_SHIFT,
+  DEFAULT_PPMI_MIN_CONTENT_SIM,
   TIME_SLOTS,
   temporalDecay,
   segmentSessions,
   buildPpmiMatrix,
+  filterPpmiByContent,
   getTimeSlot,
   buildCircadianProfile,
   detectAlbumRuns,
   computeAlbumAffinity,
   computeFatigueScores,
+  buildTrackSignatureKey,
   extractTimestampSeconds,
 };

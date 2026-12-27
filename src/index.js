@@ -14,6 +14,7 @@
  *   5. Related tracks ("getRelatedTracks")
  */
 
+const taxonomy = require('./ml/taxonomy');
 const vectors = require('./ml/vectors');
 const sessions = require('./ml/sessions');
 const kmeans = require('./ml/kmeans');
@@ -27,14 +28,17 @@ const deezer = require('./providers/deezer');
 
 const EXTENSION_ID = 'mornye-ml-mixes';
 const EXTENSION_DISPLAY_NAME = 'Mornye ML Mixes';
-const MODEL_SCHEMA_VERSION = 1;
+const MODEL_SCHEMA_VERSION = 2;
 
-const STORAGE_MODEL_KEY = 'mml:model:v1';
+const STORAGE_MODEL_KEY = 'mml:model:v2';
+const LEGACY_STORAGE_MODEL_KEY = 'mml:model:v1';
 const STORAGE_CACHE_INDEX_KEY = 'mml:cache_index:v1';
 const STORAGE_CACHE_PREFIX = 'mml:c:';
 
-const MAX_TRACKED_CACHE_KEYS = 400;
+const MAX_TRACKED_CACHE_KEYS = 800;
 const TRACKS_PER_MIX = 22;
+const MIN_COHERENT_TRACKS_PER_MIX = 4;
+const MIN_CLUSTER_GENRE_SIMILARITY = 0.3;
 const ALBUMS_PER_SHELF = 10;
 const SECONDS_PER_DAY = 86400;
 
@@ -95,12 +99,138 @@ function isUuid(val) {
   return typeof val === 'string' && UUID_RE.test(val.trim());
 }
 
+/**
+ * Unicode-safe text normalizer: strips Latin diacritics (NFC-preserving) while
+ * keeping Japanese (Kanji/Kana), Korean (Hangul), Cyrillic, and Latin letters/digits.
+ */
+function normalizeUnicodeText(str) {
+  return taxonomy
+    .stripLatinDiacritics(String(str || ''))
+    .toLowerCase()
+    .replace(/[\u2018\u2019'`]/g, '')
+    .replace(/&/g, ' and ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function slugify(str) {
-  const norm = deezer.normalizeText(str || '');
+  const norm = normalizeUnicodeText(str || '');
   if (!norm) {
     return 'item';
   }
   return norm.replace(/\s+/g, '-').slice(0, 64);
+}
+
+function extractValidReleaseYear(raw) {
+  return vectors.parseYear(raw, 1920, 2030);
+}
+
+function computeMedianYear(years) {
+  if (!Array.isArray(years) || years.length === 0) {
+    return null;
+  }
+  const valid = [];
+  for (let i = 0; i < years.length; i += 1) {
+    const y = extractValidReleaseYear(years[i]);
+    if (y !== null) {
+      valid.push(y);
+    }
+  }
+  if (valid.length === 0) {
+    return null;
+  }
+  valid.sort(function (a, b) {
+    return a - b;
+  });
+  return valid[Math.floor(valid.length / 2)];
+}
+
+/**
+ * Project a single raw feature document (`buildEntityFeatureDoc` output) into
+ * the exact same block-normalized TF-IDF vector space produced by
+ * `vectors.buildBlockNormalizedVectors`.
+ */
+function vectorizeDocWithIdf(rawDoc, idfMap, docCount) {
+  if (!rawDoc || typeof rawDoc !== 'object' || !vectors.hasGenreFeatures(rawDoc)) {
+    return {};
+  }
+  const bw = vectors.DEFAULT_BLOCK_WEIGHTS;
+  const effDocs = Number.isFinite(docCount) && docCount > 0 ? docCount : 1;
+  const unseenIdf = idfMap ? Math.log((effDocs + 1) / 2) + 1 : 1;
+
+  const blocks = {
+    genre: {},
+    macro: {},
+    era: {},
+    secondary: {},
+    other: {},
+  };
+
+  const terms = Object.keys(rawDoc);
+  for (let i = 0; i < terms.length; i += 1) {
+    const term = terms[i];
+    const rawTf = rawDoc[term];
+    if (!Number.isFinite(rawTf) || rawTf <= 0) {
+      continue;
+    }
+    if (term.indexOf('genre:') === 0) {
+      const idfVal =
+        idfMap && Object.prototype.hasOwnProperty.call(idfMap, term)
+          ? idfMap[term]
+          : unseenIdf;
+      if (Number.isFinite(idfVal) && idfVal > 0) {
+        blocks.genre[term] = Math.log1p(rawTf) * idfVal;
+      }
+    } else if (term.indexOf('macro:') === 0) {
+      const idfVal =
+        idfMap && Object.prototype.hasOwnProperty.call(idfMap, term)
+          ? idfMap[term]
+          : 1;
+      blocks.macro[term] = Math.log1p(rawTf) * (Number.isFinite(idfVal) && idfVal > 0 ? idfVal : 1);
+    } else if (term.indexOf('era:') === 0 || term.indexOf('decade:') === 0) {
+      blocks.era[term] = rawTf;
+    } else if (
+      term.indexOf('area:') === 0 ||
+      term.indexOf('script:') === 0 ||
+      term.indexOf('audio:') === 0 ||
+      term.indexOf('co:') === 0
+    ) {
+      blocks.secondary[term] = rawTf;
+    } else {
+      const idfVal =
+        idfMap && Object.prototype.hasOwnProperty.call(idfMap, term)
+          ? idfMap[term]
+          : unseenIdf;
+      if (Number.isFinite(idfVal) && idfVal > 0) {
+        blocks.other[term] = Math.log1p(rawTf) * idfVal;
+      }
+    }
+  }
+
+  if (
+    vectors.norm(blocks.genre) <= 0 &&
+    vectors.norm(blocks.macro) <= 0 &&
+    vectors.norm(blocks.other) <= 0
+  ) {
+    return {};
+  }
+
+  const combined = {};
+  const blockNames = ['genre', 'macro', 'era', 'secondary', 'other'];
+  for (let b = 0; b < blockNames.length; b += 1) {
+    const bName = blockNames[b];
+    const weight = bw[bName];
+    if (!Number.isFinite(weight) || weight <= 0) {
+      continue;
+    }
+    const unitBlock = vectors.l2Normalize(blocks[bName]);
+    if (vectors.norm(unitBlock) > 0) {
+      vectors.addScaled(combined, unitBlock, Math.sqrt(weight));
+    }
+  }
+
+  return vectors.l2Normalize(combined);
 }
 
 function parseSettings(rawConfig, baseSettings) {
@@ -381,8 +511,9 @@ function createHostContext(overrides) {
     return true;
   }
 
-  // Tracked TTL cache layered over Mornye storage
+  // Tracked TTL cache layered over Mornye storage (batched index flush)
   let cacheIndex = null;
+  let cacheIndexDirty = false;
 
   function loadCacheIndex() {
     if (Array.isArray(cacheIndex)) {
@@ -401,7 +532,14 @@ function createHostContext(overrides) {
 
   function saveCacheIndex(list) {
     cacheIndex = list;
+    cacheIndexDirty = false;
     storageSet(STORAGE_CACHE_INDEX_KEY, list);
+  }
+
+  function flushCacheIndex() {
+    if (cacheIndexDirty && Array.isArray(cacheIndex)) {
+      saveCacheIndex(cacheIndex);
+    }
   }
 
   function trackCacheKey(key) {
@@ -417,7 +555,7 @@ function createHostContext(overrides) {
         storageRemove(STORAGE_CACHE_PREFIX + oldest);
       }
     }
-    saveCacheIndex(idx);
+    cacheIndexDirty = true;
   }
 
   function untrackCacheKey(key) {
@@ -425,7 +563,7 @@ function createHostContext(overrides) {
     const pos = idx.indexOf(key);
     if (pos !== -1) {
       idx.splice(pos, 1);
-      saveCacheIndex(idx);
+      cacheIndexDirty = true;
     }
   }
 
@@ -475,8 +613,10 @@ function createHostContext(overrides) {
       storageRemove(STORAGE_CACHE_PREFIX + idx[i]);
     }
     cacheIndex = [];
+    cacheIndexDirty = false;
     storageRemove(STORAGE_CACHE_INDEX_KEY);
     storageRemove(STORAGE_MODEL_KEY);
+    storageRemove(LEGACY_STORAGE_MODEL_KEY);
     if (!getStorageBackend()) {
       fallbackStore.clear();
     }
@@ -551,6 +691,7 @@ function createHostContext(overrides) {
     httpGet: httpGet,
     cacheGet: cacheGet,
     cacheSet: cacheSet,
+    flushCacheIndex: flushCacheIndex,
     storageGet: storageGet,
     storageSet: storageSet,
     storageRemove: storageRemove,
@@ -810,7 +951,9 @@ function createKeyRegistry() {
 
   function registerArtist(name, mbid) {
     const cleanName = cleanString(name || '');
-    const normName = deezer.normalizeArtist(cleanName);
+    const primaryName = deezer.extractPrimaryArtist(cleanName) || cleanName;
+    const normName = deezer.normalizeArtist(primaryName);
+    const fullNormName = deezer.normalizeArtist(cleanName);
     const cleanMbid = isUuid(mbid) ? mbid.trim().toLowerCase() : '';
 
     let key = null;
@@ -819,16 +962,24 @@ function createKeyRegistry() {
       if (normName && !artistNameToKey[normName]) {
         artistNameToKey[normName] = key;
       }
+      if (fullNormName && fullNormName !== normName && !artistNameToKey[fullNormName]) {
+        artistNameToKey[fullNormName] = key;
+      }
       artistKeyToMbid[key] = cleanMbid;
     } else if (normName && artistNameToKey[normName]) {
       key = artistNameToKey[normName];
+    } else if (fullNormName && artistNameToKey[fullNormName]) {
+      key = artistNameToKey[fullNormName];
     } else if (normName) {
       key = 'name:' + normName;
       artistNameToKey[normName] = key;
+    } else if (fullNormName) {
+      key = 'name:' + fullNormName;
+      artistNameToKey[fullNormName] = key;
     }
 
-    if (key && cleanName && !artistKeyToName[key]) {
-      artistKeyToName[key] = cleanName;
+    if (key && primaryName && !artistKeyToName[key]) {
+      artistKeyToName[key] = primaryName;
     }
     return key;
   }
@@ -840,13 +991,19 @@ function createKeyRegistry() {
     const mbid =
       item.artistMbid ||
       item.artist_mbid ||
-      (Array.isArray(item.artistMbids) && item.artistMbids.length > 0 ? item.artistMbids[0] : null);
-    const name =
+      (Array.isArray(item.artistMbids) && item.artistMbids.length > 0 ? item.artistMbids[0] : null) ||
+      (Array.isArray(item.artistCredits) && item.artistCredits.length > 0 && item.artistCredits[0].mbid
+        ? item.artistCredits[0].mbid
+        : null);
+    const rawName =
+      (Array.isArray(item.artistCredits) && item.artistCredits.length > 0 && item.artistCredits[0].name
+        ? item.artistCredits[0].name
+        : '') ||
       item.artistName ||
       item.artist_name ||
       item.artist ||
-      (typeof item.artists === 'string' ? item.artists.split(',')[0] : '');
-    return registerArtist(name, mbid);
+      (typeof item.artists === 'string' ? deezer.extractPrimaryArtist(item.artists) : '');
+    return registerArtist(rawName, mbid);
   }
 
   function registerAlbum(title, artistKey, releaseGroupMbid) {
@@ -934,14 +1091,18 @@ function formatTagsForDescription(topTags, discoveryPct) {
 }
 
 function buildTrackSignature(artistName, trackTitle) {
-  return deezer.normalizeArtist(artistName || '') + '::' + deezer.normalizeTitle(trackTitle || '');
+  const primary = deezer.extractPrimaryArtist(artistName || '') || (artistName || '');
+  return deezer.normalizeArtist(primary) + '::' + deezer.normalizeTitle(trackTitle || '');
 }
 
 function buildAlbumSignature(artistName, albumTitle) {
-  return deezer.normalizeArtist(artistName || '') + '::' + deezer.normalizeTitle(albumTitle || '');
+  const primary = deezer.extractPrimaryArtist(artistName || '') || (artistName || '');
+  return deezer.normalizeArtist(primary) + '::' + deezer.normalizeTitle(albumTitle || '');
 }
 
-function enrichTrackListWithDeezer(ctx, tracks, budgetState, maxNewLookups) {
+function enrichTrackListWithDeezer(ctx, tracks, budgetState, maxNewLookups, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const fetchIsrc = opts.fetchIsrc !== false;
   const enriched = [];
   for (let i = 0; i < tracks.length; i += 1) {
     const trk = tracks[i];
@@ -961,7 +1122,7 @@ function enrichTrackListWithDeezer(ctx, tracks, budgetState, maxNewLookups) {
         artist: trk.artists,
         album: trk.album_name || '',
       },
-      { fetchIsrc: true }
+      { fetchIsrc: fetchIsrc }
     );
     if (found && found.deezerId) {
       enriched.push(
@@ -990,6 +1151,84 @@ function enrichTrackListWithDeezer(ctx, tracks, budgetState, maxNewLookups) {
     }
   }
   return enriched;
+}
+
+function mergeTagListIntoMeta(targetList, incoming) {
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    return;
+  }
+  const byName = Object.create(null);
+  for (let i = 0; i < targetList.length; i += 1) {
+    const item = targetList[i];
+    const key = typeof item === 'string' ? item.toLowerCase() : String(item && item.name || '').toLowerCase();
+    if (key) {
+      byName[key] = item;
+    }
+  }
+  for (let i = 0; i < incoming.length; i += 1) {
+    const raw = incoming[i];
+    const name = typeof raw === 'string' ? raw.trim() : cleanString(raw && raw.name ? raw.name : '');
+    if (!name) {
+      continue;
+    }
+    const key = name.toLowerCase();
+    const count = typeof raw === 'object' && raw && Number.isFinite(Number(raw.count)) ? Number(raw.count) : 1;
+    const isGenre = typeof raw === 'object' && raw && raw.isGenre !== undefined ? Boolean(raw.isGenre) : undefined;
+    if (!byName[key]) {
+      const entry = { name: name, count: count };
+      if (isGenre !== undefined) {
+        entry.isGenre = isGenre;
+      }
+      targetList.push(entry);
+      byName[key] = entry;
+    } else if (typeof byName[key] === 'object') {
+      if (count > (byName[key].count || 0)) {
+        byName[key].count = count;
+      }
+      if (isGenre === true) {
+        byName[key].isGenre = true;
+      }
+    }
+  }
+}
+
+function hasAnyDirectTags(metaObj) {
+  if (!metaObj || typeof metaObj !== 'object') {
+    return false;
+  }
+  return (
+    (Array.isArray(metaObj.genres) && metaObj.genres.length > 0) ||
+    (Array.isArray(metaObj.tags) && metaObj.tags.length > 0) ||
+    (Array.isArray(metaObj.deezerGenres) && metaObj.deezerGenres.length > 0)
+  );
+}
+
+function extractCanonicalTagNames(metaObj) {
+  if (!metaObj || typeof metaObj !== 'object') {
+    return [];
+  }
+  const raw = [];
+  if (Array.isArray(metaObj.genres)) {
+    for (let i = 0; i < metaObj.genres.length; i += 1) {
+      const g = metaObj.genres[i];
+      raw.push(typeof g === 'string' ? { name: g, weight: 1.2, isGenre: true } : Object.assign({}, g, { isGenre: true }));
+    }
+  }
+  if (Array.isArray(metaObj.tags)) {
+    for (let i = 0; i < metaObj.tags.length; i += 1) {
+      const t = metaObj.tags[i];
+      raw.push(typeof t === 'string' ? { name: t, weight: 1 } : t);
+    }
+  }
+  if (Array.isArray(metaObj.deezerGenres)) {
+    for (let i = 0; i < metaObj.deezerGenres.length; i += 1) {
+      raw.push({ name: metaObj.deezerGenres[i], weight: 1, source: 'deezer' });
+    }
+  }
+  const sanitized = taxonomy.sanitizeWeightedTags(raw);
+  return sanitized.tags.map(function (t) {
+    return t.name;
+  });
 }
 
 function trainModel(ctx, settings, options) {
@@ -1027,6 +1266,9 @@ function trainModel(ctx, settings, options) {
 
   if (!Array.isArray(listens) || listens.length === 0) {
     const check = listenbrainz.validateUser(ctx, username);
+    if (typeof ctx.flushCacheIndex === 'function') {
+      ctx.flushCacheIndex();
+    }
     if (!check.exists) {
       return {
         ok: false,
@@ -1058,19 +1300,44 @@ function trainModel(ctx, settings, options) {
     bypassCache: bypassCache,
   });
 
-  // 2. Canonical key registry (pass 1: register MBIDs from stats & listens so names resolve to MBIDs)
+  // 2. Canonical key registry (pass 1: register MBIDs from stats, listens & collaborator credits)
   const keys = createKeyRegistry();
+  const artistMbidToKey = Object.create(null);
+
+  function trackArtistMbid(key, mbid) {
+    if (key && isUuid(mbid)) {
+      const cleanMbid = mbid.trim().toLowerCase();
+      artistMbidToKey[cleanMbid] = key;
+      keys.artistKeyToMbid[key] = cleanMbid;
+    }
+  }
 
   for (let i = 0; i < topArtistsAll.length; i += 1) {
-    keys.registerArtist(topArtistsAll[i].artistName, topArtistsAll[i].artistMbid);
+    const k = keys.registerArtist(topArtistsAll[i].artistName, topArtistsAll[i].artistMbid);
+    trackArtistMbid(k, topArtistsAll[i].artistMbid);
   }
   for (let i = 0; i < topArtistsMonth.length; i += 1) {
-    keys.registerArtist(topArtistsMonth[i].artistName, topArtistsMonth[i].artistMbid);
+    const k = keys.registerArtist(topArtistsMonth[i].artistName, topArtistsMonth[i].artistMbid);
+    trackArtistMbid(k, topArtistsMonth[i].artistMbid);
   }
   for (let i = 0; i < listens.length; i += 1) {
     const l = listens[i];
     const mbid = Array.isArray(l.artistMbids) && l.artistMbids.length > 0 ? l.artistMbids[0] : null;
-    keys.registerArtist(l.artistName, mbid);
+    const primaryName =
+      Array.isArray(l.artistCredits) && l.artistCredits.length > 0 && l.artistCredits[0].name
+        ? l.artistCredits[0].name
+        : l.artistName;
+    const k = keys.registerArtist(primaryName, mbid);
+    trackArtistMbid(k, mbid);
+    if (Array.isArray(l.artistCredits)) {
+      for (let c = 0; c < l.artistCredits.length; c += 1) {
+        const cred = l.artistCredits[c];
+        if (cred && (cred.name || cred.mbid)) {
+          const ck = keys.registerArtist(cred.name || '', cred.mbid || null);
+          trackArtistMbid(ck, cred.mbid);
+        }
+      }
+    }
   }
 
   // Register album MBIDs
@@ -1093,21 +1360,23 @@ function trainModel(ctx, settings, options) {
   }
 
   // 3. Aggregate user history statistics with temporal decay
-  const artistStats = Object.create(null); // artistKey -> { key, name, mbid, playCount, decayedWeight, recentWeight, albums: Set }
-  const albumPlayStats = Object.create(null); // albumKey -> { key, title, artistKey, artistName, releaseGroupMbid, playCount, decayedWeight, recentWeight, caaCoverUrl }
-  const trackPlayStats = Object.create(null); // trackKey -> { key, sig, trackName, artistName, artistKey, albumName, albumKey, recordingMbid, releaseGroupMbid, playCount, decayedWeight, lastPlayedAt }
+  const artistStats = Object.create(null);
+  const albumPlayStats = Object.create(null);
+  const trackPlayStats = Object.create(null);
   const knownTrackSigs = new Set();
   const knownArtistKeys = new Set();
   const recentArtistKeys = new Set();
+  const artistSampleTitles = Object.create(null); // artistKey -> sample titles for script detection
 
   function ensureArtistStat(artistKey, name, mbid) {
     if (!artistKey) {
       return null;
     }
+    const displayName = cleanString(deezer.extractPrimaryArtist(name || '') || name || '');
     if (!artistStats[artistKey]) {
       artistStats[artistKey] = {
         key: artistKey,
-        name: cleanString(name || keys.artistKeyToName[artistKey] || 'Artista desconocido'),
+        name: displayName || keys.artistKeyToName[artistKey] || 'Artista desconocido',
         mbid: isUuid(mbid) ? mbid.toLowerCase() : (keys.artistKeyToMbid[artistKey] || null),
         playCount: 0,
         decayedWeight: 0,
@@ -1117,11 +1386,24 @@ function trainModel(ctx, settings, options) {
       if (!artistStats[artistKey].mbid && isUuid(mbid)) {
         artistStats[artistKey].mbid = mbid.toLowerCase();
       }
-      if (artistStats[artistKey].name === 'Artista desconocido' && name) {
-        artistStats[artistKey].name = cleanString(name);
+      if (artistStats[artistKey].name === 'Artista desconocido' && displayName) {
+        artistStats[artistKey].name = displayName;
       }
     }
+    trackArtistMbid(artistKey, artistStats[artistKey].mbid);
     return artistStats[artistKey];
+  }
+
+  function recordSampleTitle(artistKey, title) {
+    if (!artistKey || !title) {
+      return;
+    }
+    if (!artistSampleTitles[artistKey]) {
+      artistSampleTitles[artistKey] = [];
+    }
+    if (artistSampleTitles[artistKey].length < 5 && artistSampleTitles[artistKey].indexOf(title) === -1) {
+      artistSampleTitles[artistKey].push(title);
+    }
   }
 
   for (let i = 0; i < listens.length; i += 1) {
@@ -1145,6 +1427,9 @@ function trainModel(ctx, settings, options) {
       st.decayedWeight += decay;
       if (ageDays <= 14) {
         st.recentWeight += decay;
+      }
+      if (l.trackName) {
+        recordSampleTitle(artistKey, l.trackName);
       }
     }
 
@@ -1179,10 +1464,15 @@ function trainModel(ctx, settings, options) {
           trackName: l.trackName,
           artistName: l.artistName,
           artistKey: artistKey,
+          artistMbids: Array.isArray(l.artistMbids) ? l.artistMbids.slice() : [],
+          artistCredits: Array.isArray(l.artistCredits) ? l.artistCredits.slice() : [],
           albumName: l.releaseName || '',
           albumKey: albumKey,
           recordingMbid: l.recordingMbid || null,
           releaseGroupMbid: l.releaseGroupMbid || null,
+          isrc: l.isrc || '',
+          durationMs: l.durationMs || 0,
+          userTags: Array.isArray(l.userTags) ? l.userTags.slice() : [],
           playCount: 0,
           decayedWeight: 0,
           lastPlayedAt: ts || 0,
@@ -1217,7 +1507,6 @@ function trainModel(ctx, settings, options) {
     }
   }
 
-  // Merge top release-groups into albumPlayStats
   function mergeTopReleaseGroups(rows, recentBoost) {
     for (let i = 0; i < rows.length; i += 1) {
       const rg = rows[i];
@@ -1256,16 +1545,8 @@ function trainModel(ctx, settings, options) {
   mergeTopReleaseGroups(topAlbumsMonth, true);
   mergeTopReleaseGroups(topAlbumsAll, false);
 
-  // 4. Session segmentation, PPMI co-occurrence, album affinity & fatigue
+  // 4. Session segmentation, album affinity & fatigue (PPMI built after content vectors for content gating)
   const userSessions = sessions.segmentSessions(listens, sessions.DEFAULT_SESSION_GAP_SECONDS);
-  const artistPpmi = sessions.buildPpmiMatrix(userSessions, keys.resolveArtistKey, {
-    minCount: 2,
-    maxNeighbors: 25,
-  });
-  const albumPpmi = sessions.buildPpmiMatrix(userSessions, keys.resolveAlbumKey, {
-    minCount: 2,
-    maxNeighbors: 20,
-  });
   const albumAffinity = sessions.computeAlbumAffinity(userSessions, {
     albumKeyExtractor: keys.resolveAlbumKey,
     trackKeyExtractor: keys.resolveTrackKey,
@@ -1276,7 +1557,6 @@ function trainModel(ctx, settings, options) {
     artistKeyExtractor: keys.resolveArtistKey,
   });
 
-  // Sort user artists by decayedWeight desc
   const rankedUserArtists = Object.keys(artistStats)
     .map(function (k) {
       return artistStats[k];
@@ -1285,68 +1565,6 @@ function trainModel(ctx, settings, options) {
       return b.decayedWeight - a.decayedWeight;
     });
 
-  // 5. Enrich top artists with MusicBrainz metadata first so no-MBID listens resolve MBIDs before Labs discovery
-  const mbBudget = musicbrainz.createRequestBudget({
-    maxRequests: 14,
-    minIntervalMs: 1050,
-    maxElapsedMs: 22000,
-  });
-
-  const artistMetaByKey = Object.create(null); // artistKey -> { tags, genres, year, mbid }
-  const artistMbidToKey = Object.create(null); // lowercase artist MBID -> canonical artistKey
-  const maxMbArtists = Math.min(rankedUserArtists.length, 14);
-  for (let i = 0; i < maxMbArtists; i += 1) {
-    const a = rankedUserArtists[i];
-    if (a.mbid) {
-      artistMbidToKey[a.mbid.toLowerCase()] = a.key;
-    }
-    const meta = musicbrainz.getArtistMetadata(
-      ctx,
-      { mbid: a.mbid, name: a.name },
-      { budget: mbBudget }
-    );
-    if (meta) {
-      const resolvedMbid = meta.mbid ? String(meta.mbid).toLowerCase() : (a.mbid ? a.mbid.toLowerCase() : null);
-      artistMetaByKey[a.key] = {
-        tags: Array.isArray(meta.tags) ? meta.tags : [],
-        genres: [],
-        year: meta.beginYear || null,
-        mbid: resolvedMbid,
-      };
-      if (resolvedMbid) {
-        artistMbidToKey[resolvedMbid] = a.key;
-        if (!a.mbid) {
-          a.mbid = resolvedMbid;
-          keys.artistKeyToMbid[a.key] = resolvedMbid;
-        }
-      }
-    }
-  }
-
-  // 6. Fetch ListenBrainz Labs similar artists for top artist MBIDs (including newly resolved MusicBrainz MBIDs)
-  const seedArtistMbids = [];
-  const seenSeedMbids = new Set();
-  for (let i = 0; i < rankedUserArtists.length && seedArtistMbids.length < 12; i += 1) {
-    const mbid = rankedUserArtists[i].mbid ? String(rankedUserArtists[i].mbid).toLowerCase() : '';
-    if (mbid && !seenSeedMbids.has(mbid)) {
-      seenSeedMbids.add(mbid);
-      seedArtistMbids.push(mbid);
-    }
-  }
-  const similarArtists =
-    seedArtistMbids.length > 0
-      ? listenbrainz.fetchSimilarArtists(ctx, seedArtistMbids, {
-          maxSeedArtists: 12,
-          limit: 30,
-          bypassCache: bypassCache,
-        })
-      : [];
-
-  for (let i = 0; i < similarArtists.length; i += 1) {
-    keys.registerArtist(similarArtists[i].artistName, similarArtists[i].artistMbid);
-  }
-
-  // Enrich top release-groups with MusicBrainz tags/year (up to 4 if budget remains)
   const rankedUserAlbums = Object.keys(albumPlayStats)
     .map(function (k) {
       return albumPlayStats[k];
@@ -1355,11 +1573,455 @@ function trainModel(ctx, settings, options) {
       return b.decayedWeight - a.decayedWeight;
     });
 
+  const sortedHistoryTracks = Object.keys(trackPlayStats)
+    .map(function (k) {
+      return trackPlayStats[k];
+    })
+    .sort(function (a, b) {
+      return b.decayedWeight - a.decayedWeight;
+    });
+
+  // 5. Multi-Level High-Coverage Enrichment (LB Bulk -> MB fallback -> Deezer genreMap/albums)
+  // Metadata stores:
+  //   artistMetaByKey[key] = { genres: [], tags: [], deezerGenres: [], area, type, beginYear, deezerArtistId, mbid }
+  //   artistReleaseYears[key] = [year, ...] (strictly actual release years from recordings/RGs/Deezer albums)
+  //   recordingMetaByMbid[recMbid] = normalized LB recording bulk entry
+  //   rgMetaByMbid[rgMbid] = { genres, tags, deezerGenres, releaseYear, firstReleaseDate }
+  //   albumMetaByKey[albKey] = { genres, tags, deezerGenres, releaseYear, firstReleaseDate }
+  const artistMetaByKey = Object.create(null);
+  const artistReleaseYears = Object.create(null);
+  const recordingMetaByMbid = Object.create(null);
+  const rgMetaByMbid = Object.create(null);
   const albumMetaByKey = Object.create(null);
-  for (let i = 0; i < Math.min(rankedUserAlbums.length, 6); i += 1) {
+
+  function ensureArtistMeta(artistKey, mbid) {
+    if (!artistKey) {
+      return null;
+    }
+    if (!artistMetaByKey[artistKey]) {
+      artistMetaByKey[artistKey] = {
+        genres: [],
+        tags: [],
+        deezerGenres: [],
+        area: null,
+        type: null,
+        beginYear: null,
+        deezerArtistId: null,
+        mbid: isUuid(mbid) ? mbid.toLowerCase() : (keys.artistKeyToMbid[artistKey] || null),
+      };
+    } else if (!artistMetaByKey[artistKey].mbid && isUuid(mbid)) {
+      artistMetaByKey[artistKey].mbid = mbid.toLowerCase();
+    }
+    return artistMetaByKey[artistKey];
+  }
+
+  function recordArtistReleaseYear(artistKey, rawYear) {
+    if (!artistKey) {
+      return;
+    }
+    const y = extractValidReleaseYear(rawYear);
+    if (y === null) {
+      return;
+    }
+    if (!artistReleaseYears[artistKey]) {
+      artistReleaseYears[artistKey] = [];
+    }
+    artistReleaseYears[artistKey].push(y);
+  }
+
+  function ensureRgMeta(rgMbid, albKey) {
+    let target = null;
+    if (rgMbid && rgMetaByMbid[rgMbid]) {
+      target = rgMetaByMbid[rgMbid];
+    } else if (albKey && albumMetaByKey[albKey]) {
+      target = albumMetaByKey[albKey];
+    } else {
+      target = {
+        genres: [],
+        tags: [],
+        deezerGenres: [],
+        releaseYear: null,
+        firstReleaseDate: '',
+      };
+    }
+    if (rgMbid) {
+      rgMetaByMbid[rgMbid] = target;
+    }
+    if (albKey) {
+      albumMetaByKey[albKey] = target;
+    }
+    return target;
+  }
+
+  function applyLbBulkArtistMeta(artMeta, fallbackKey) {
+    if (!artMeta || typeof artMeta !== 'object') {
+      return null;
+    }
+    const mbid = isUuid(artMeta.mbid) ? artMeta.mbid.toLowerCase() : null;
+    const key =
+      (mbid && artistMbidToKey[mbid]) ||
+      fallbackKey ||
+      keys.registerArtist(artMeta.name || '', mbid);
+    if (!key) {
+      return null;
+    }
+    trackArtistMbid(key, mbid);
+    const meta = ensureArtistMeta(key, mbid);
+    if (Array.isArray(artMeta.genres) && artMeta.genres.length > 0) {
+      mergeTagListIntoMeta(meta.genres, artMeta.genres);
+    }
+    if (Array.isArray(artMeta.tags) && artMeta.tags.length > 0) {
+      mergeTagListIntoMeta(meta.tags, artMeta.tags);
+    }
+    if (!meta.area && artMeta.area) {
+      meta.area = artMeta.area;
+    }
+    if (!meta.type && artMeta.type) {
+      meta.type = artMeta.type;
+    }
+    if (!meta.beginYear && artMeta.beginYear) {
+      meta.beginYear = extractValidReleaseYear(artMeta.beginYear);
+    }
+    if (!meta.deezerArtistId && artMeta.deezerArtistId) {
+      meta.deezerArtistId = String(artMeta.deezerArtistId);
+    }
+    return key;
+  }
+
+  function splitTypedTags(list) {
+    const genres = [];
+    const tags = [];
+    if (!Array.isArray(list)) {
+      return { genres: genres, tags: tags };
+    }
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i];
+      if (!item || typeof item !== 'object' || !item.name) {
+        continue;
+      }
+      if (item.isGenre) {
+        genres.push(item);
+      } else {
+        tags.push(item);
+      }
+    }
+    return { genres: genres, tags: tags };
+  }
+
+  // Step 5.1 — ListenBrainz Bulk Recording Metadata (top ~100 listened + top ~50 CF recordings)
+  const bulkRecMbidSet = new Set();
+  const bulkRecMbids = [];
+  for (let i = 0; i < sortedHistoryTracks.length && bulkRecMbids.length < 100; i += 1) {
+    const rMbid = sortedHistoryTracks[i].recordingMbid;
+    if (isUuid(rMbid)) {
+      const low = rMbid.toLowerCase();
+      if (!bulkRecMbidSet.has(low)) {
+        bulkRecMbidSet.add(low);
+        bulkRecMbids.push(low);
+      }
+    }
+  }
+  let cfRecAdded = 0;
+  for (let i = 0; i < cfRecs.length && cfRecAdded < 50; i += 1) {
+    const rMbid = cfRecs[i].recordingMbid;
+    if (isUuid(rMbid)) {
+      const low = rMbid.toLowerCase();
+      if (!bulkRecMbidSet.has(low)) {
+        bulkRecMbidSet.add(low);
+        bulkRecMbids.push(low);
+        cfRecAdded += 1;
+      }
+    }
+  }
+
+  const extraArtistMbidsFromBulk = [];
+  const recBulkMap =
+    bulkRecMbids.length > 0
+      ? listenbrainz.fetchRecordingMetadataBulk(ctx, bulkRecMbids, { bypassCache: bypassCache })
+      : {};
+
+  const recBulkKeys = Object.keys(recBulkMap);
+  for (let i = 0; i < recBulkKeys.length; i += 1) {
+    const rMbid = recBulkKeys[i].toLowerCase();
+    const recMeta = recBulkMap[recBulkKeys[i]];
+    if (!recMeta || typeof recMeta !== 'object') {
+      continue;
+    }
+    recordingMetaByMbid[rMbid] = recMeta;
+    const recYear = extractValidReleaseYear(recMeta.releaseYear);
+    const rgMbid = isUuid(recMeta.releaseGroupMbid) ? recMeta.releaseGroupMbid.toLowerCase() : null;
+
+    // Register artists returned in recording metadata & associate actual releaseYear
+    let primaryArtKey = null;
+    if (Array.isArray(recMeta.artists)) {
+      for (let aIdx = 0; aIdx < recMeta.artists.length; aIdx += 1) {
+        const ra = recMeta.artists[aIdx];
+        if (!ra || (!ra.name && !ra.mbid)) {
+          continue;
+        }
+        const ak = keys.registerArtist(ra.name || '', ra.mbid || null);
+        if (aIdx === 0) {
+          primaryArtKey = ak;
+        }
+        if (ak) {
+          trackArtistMbid(ak, ra.mbid);
+          const meta = ensureArtistMeta(ak, ra.mbid);
+          if (!meta.area && ra.area) {
+            meta.area = ra.area;
+          }
+          if (!meta.type && ra.type) {
+            meta.type = ra.type;
+          }
+          if (!meta.deezerArtistId && ra.deezerArtistId) {
+            meta.deezerArtistId = String(ra.deezerArtistId);
+          }
+          if (ra.mbid) {
+            extraArtistMbidsFromBulk.push(String(ra.mbid).toLowerCase());
+          }
+          if (recYear !== null) {
+            recordArtistReleaseYear(ak, recYear);
+          }
+          // Recording's artistTags serve as initial artist metadata (merged with artist bulk below)
+          if (aIdx === 0 && Array.isArray(recMeta.artistTags) && recMeta.artistTags.length > 0) {
+            const split = splitTypedTags(recMeta.artistTags);
+            mergeTagListIntoMeta(meta.genres, split.genres);
+            mergeTagListIntoMeta(meta.tags, split.tags);
+          }
+        }
+      }
+    }
+
+    // Store release-group metadata from recording bulk response
+    if (rgMbid || recMeta.releaseName) {
+      const albKey = recMeta.releaseName
+        ? keys.registerAlbum(recMeta.releaseName, primaryArtKey, rgMbid)
+        : rgMbid;
+      const rgTarget = ensureRgMeta(rgMbid, albKey);
+      if (recYear !== null && !rgTarget.releaseYear) {
+        rgTarget.releaseYear = recYear;
+        if (!rgTarget.firstReleaseDate) {
+          rgTarget.firstReleaseDate = String(recYear);
+        }
+      }
+      if (Array.isArray(recMeta.releaseGroupTags) && recMeta.releaseGroupTags.length > 0) {
+        const splitRg = splitTypedTags(recMeta.releaseGroupTags);
+        mergeTagListIntoMeta(rgTarget.genres, splitRg.genres);
+        mergeTagListIntoMeta(rgTarget.tags, splitRg.tags);
+      }
+    }
+  }
+
+  // Step 5.2 — ListenBrainz Bulk Artist Metadata (up to ~125 unique user + collaborator + CF artist MBIDs)
+  const bulkArtistMbids = [];
+  const seenBulkArtistMbids = new Set();
+
+  function pushBulkArtistMbid(mbid) {
+    if (!isUuid(mbid) || bulkArtistMbids.length >= 125) {
+      return;
+    }
+    const low = mbid.trim().toLowerCase();
+    if (!seenBulkArtistMbids.has(low)) {
+      seenBulkArtistMbids.add(low);
+      bulkArtistMbids.push(low);
+    }
+  }
+
+  for (let i = 0; i < rankedUserArtists.length; i += 1) {
+    pushBulkArtistMbid(rankedUserArtists[i].mbid);
+  }
+  for (let i = 0; i < sortedHistoryTracks.length; i += 1) {
+    const mbids = sortedHistoryTracks[i].artistMbids;
+    if (Array.isArray(mbids)) {
+      for (let j = 0; j < mbids.length; j += 1) {
+        pushBulkArtistMbid(mbids[j]);
+      }
+    }
+  }
+  for (let i = 0; i < cfRecs.length; i += 1) {
+    const mbids = cfRecs[i].artistMbids;
+    if (Array.isArray(mbids) && mbids.length > 0) {
+      pushBulkArtistMbid(mbids[0]);
+    }
+  }
+  for (let i = 0; i < extraArtistMbidsFromBulk.length; i += 1) {
+    pushBulkArtistMbid(extraArtistMbidsFromBulk[i]);
+  }
+
+  if (bulkArtistMbids.length > 0) {
+    const artistBulkMap = listenbrainz.fetchArtistMetadataBulk(ctx, bulkArtistMbids, {
+      bypassCache: bypassCache,
+    });
+    const abKeys = Object.keys(artistBulkMap);
+    for (let i = 0; i < abKeys.length; i += 1) {
+      applyLbBulkArtistMeta(artistBulkMap[abKeys[i]], null);
+    }
+  }
+
+  // Step 5.3 — ListenBrainz Bulk Release-Group Metadata (up to ~50 RGs missing dates/tags)
+  const bulkRgMbids = [];
+  const seenBulkRgMbids = new Set();
+
+  function pushBulkRgMbid(rgMbid) {
+    if (!isUuid(rgMbid) || bulkRgMbids.length >= 50) {
+      return;
+    }
+    const low = rgMbid.trim().toLowerCase();
+    if (seenBulkRgMbids.has(low)) {
+      return;
+    }
+    const existing = rgMetaByMbid[low];
+    if (existing && existing.releaseYear && hasAnyDirectTags(existing)) {
+      return;
+    }
+    seenBulkRgMbids.add(low);
+    bulkRgMbids.push(low);
+  }
+
+  for (let i = 0; i < rankedUserAlbums.length; i += 1) {
+    pushBulkRgMbid(rankedUserAlbums[i].releaseGroupMbid);
+  }
+  for (let i = 0; i < sortedHistoryTracks.length; i += 1) {
+    pushBulkRgMbid(sortedHistoryTracks[i].releaseGroupMbid);
+  }
+  for (let i = 0; i < cfRecs.length; i += 1) {
+    pushBulkRgMbid(cfRecs[i].releaseGroupMbid);
+  }
+
+  if (bulkRgMbids.length > 0) {
+    const rgBulkMap = listenbrainz.fetchReleaseGroupMetadataBulk(ctx, bulkRgMbids, {
+      bypassCache: bypassCache,
+    });
+    const rgKeys = Object.keys(rgBulkMap);
+    for (let i = 0; i < rgKeys.length; i += 1) {
+      const rgMbid = rgKeys[i].toLowerCase();
+      const rgMeta = rgBulkMap[rgKeys[i]];
+      if (!rgMeta || typeof rgMeta !== 'object') {
+        continue;
+      }
+      const rgYear = extractValidReleaseYear(rgMeta.releaseYear);
+      let primaryArtKey = null;
+      if (Array.isArray(rgMeta.artists) && rgMeta.artists.length > 0) {
+        const ra = rgMeta.artists[0];
+        primaryArtKey = keys.registerArtist(ra.name || '', ra.mbid || null);
+        if (primaryArtKey) {
+          trackArtistMbid(primaryArtKey, ra.mbid);
+          const aMeta = ensureArtistMeta(primaryArtKey, ra.mbid);
+          if (!aMeta.area && ra.area) {
+            aMeta.area = ra.area;
+          }
+          if (!aMeta.type && ra.type) {
+            aMeta.type = ra.type;
+          }
+          if (!aMeta.deezerArtistId && ra.deezerArtistId) {
+            aMeta.deezerArtistId = String(ra.deezerArtistId);
+          }
+          if (rgYear !== null) {
+            recordArtistReleaseYear(primaryArtKey, rgYear);
+          }
+          if (!hasAnyDirectTags(aMeta) && Array.isArray(rgMeta.artistTags) && rgMeta.artistTags.length > 0) {
+            const splitArt = splitTypedTags(rgMeta.artistTags);
+            mergeTagListIntoMeta(aMeta.genres, splitArt.genres);
+            mergeTagListIntoMeta(aMeta.tags, splitArt.tags);
+          }
+        }
+      }
+      const albKey = rgMeta.name ? keys.registerAlbum(rgMeta.name, primaryArtKey, rgMbid) : rgMbid;
+      const rgTarget = ensureRgMeta(rgMbid, albKey);
+      if (rgYear !== null && !rgTarget.releaseYear) {
+        rgTarget.releaseYear = rgYear;
+        if (!rgTarget.firstReleaseDate) {
+          rgTarget.firstReleaseDate = String(rgYear);
+        }
+      }
+      if (Array.isArray(rgMeta.genres) && rgMeta.genres.length > 0) {
+        mergeTagListIntoMeta(rgTarget.genres, rgMeta.genres);
+      }
+      if (Array.isArray(rgMeta.tags) && rgMeta.tags.length > 0) {
+        mergeTagListIntoMeta(rgTarget.tags, rgMeta.tags);
+      }
+      // If artist still has no direct tags, associate their OWN album's tags (never another artist's)
+      if (primaryArtKey && !hasAnyDirectTags(artistMetaByKey[primaryArtKey]) && hasAnyDirectTags(rgTarget)) {
+        const aMeta = ensureArtistMeta(primaryArtKey, null);
+        mergeTagListIntoMeta(aMeta.genres, rgTarget.genres);
+        mergeTagListIntoMeta(aMeta.tags, rgTarget.tags);
+      }
+    }
+  }
+
+  // Step 5.4 — MusicBrainz Fallback strictly for unmapped / no-MBID artists & missing release-groups
+  const mbBudget = musicbrainz.createRequestBudget({
+    maxRequests: 14,
+    minIntervalMs: 1050,
+    maxElapsedMs: 22000,
+  });
+
+  const newlyResolvedMbids = [];
+  const maxMbArtistsCheck = Math.min(rankedUserArtists.length, 16);
+  for (let i = 0; i < maxMbArtistsCheck && mbBudget.used < mbBudget.maxRequests; i += 1) {
+    const a = rankedUserArtists[i];
+    const existing = artistMetaByKey[a.key];
+    const hasTags = hasAnyDirectTags(existing);
+    const hasMbid = Boolean(a.mbid);
+    if (hasTags && hasMbid) {
+      continue;
+    }
+    const meta = musicbrainz.getArtistMetadata(
+      ctx,
+      { mbid: a.mbid, name: a.name },
+      { budget: mbBudget }
+    );
+    if (meta) {
+      const resolvedMbid = isUuid(meta.mbid)
+        ? String(meta.mbid).toLowerCase()
+        : (a.mbid ? String(a.mbid).toLowerCase() : null);
+      const target = ensureArtistMeta(a.key, resolvedMbid);
+      if (Array.isArray(meta.genres) && meta.genres.length > 0) {
+        mergeTagListIntoMeta(target.genres, meta.genres);
+      }
+      const userTagsList = Array.isArray(meta.userTags)
+        ? meta.userTags
+        : (Array.isArray(meta.tags) ? meta.tags : []);
+      if (userTagsList.length > 0) {
+        mergeTagListIntoMeta(target.tags, userTagsList);
+      }
+      if (!target.area && (meta.area || meta.country)) {
+        target.area = meta.area || meta.country;
+      }
+      if (!target.type && meta.type) {
+        target.type = meta.type;
+      }
+      if (!target.beginYear && meta.beginYear) {
+        target.beginYear = extractValidReleaseYear(meta.beginYear);
+      }
+      if (resolvedMbid) {
+        trackArtistMbid(a.key, resolvedMbid);
+        if (!a.mbid) {
+          a.mbid = resolvedMbid;
+        }
+        if (!hasAnyDirectTags(target) || meta.fromSearch) {
+          newlyResolvedMbids.push(resolvedMbid);
+        }
+      }
+    }
+  }
+
+  // Upgrade any MB search-resolved artist MBIDs via 1 fast LB artist bulk GET
+  if (newlyResolvedMbids.length > 0) {
+    const upgradedMap = listenbrainz.fetchArtistMetadataBulk(ctx, newlyResolvedMbids, {
+      bypassCache: bypassCache,
+    });
+    const upKeys = Object.keys(upgradedMap);
+    for (let i = 0; i < upKeys.length; i += 1) {
+      applyLbBulkArtistMeta(upgradedMap[upKeys[i]], null);
+    }
+  }
+
+  // Enrich top release-groups missing dates/tags with remaining MB budget (up to 6)
+  for (let i = 0; i < Math.min(rankedUserAlbums.length, 6) && mbBudget.used < mbBudget.maxRequests; i += 1) {
     const alb = rankedUserAlbums[i];
-    if (!alb.releaseGroupMbid && mbBudget.used >= mbBudget.maxRequests) {
-      break;
+    const existingRg = (alb.releaseGroupMbid && rgMetaByMbid[alb.releaseGroupMbid.toLowerCase()]) || albumMetaByKey[alb.key];
+    if (existingRg && existingRg.releaseYear && hasAnyDirectTags(existingRg)) {
+      continue;
     }
     const meta = musicbrainz.getReleaseGroupMetadata(
       ctx,
@@ -1367,203 +2029,486 @@ function trainModel(ctx, settings, options) {
       { budget: mbBudget }
     );
     if (meta) {
-      albumMetaByKey[alb.key] = meta;
-      if (meta.tags && meta.tags.length > 0 && alb.artistKey) {
-        if (!artistMetaByKey[alb.artistKey]) {
-          artistMetaByKey[alb.artistKey] = { tags: [], genres: [], year: meta.year || null, mbid: null };
+      const rgMbid = isUuid(meta.mbid)
+        ? String(meta.mbid).toLowerCase()
+        : (alb.releaseGroupMbid ? String(alb.releaseGroupMbid).toLowerCase() : null);
+      const rgTarget = ensureRgMeta(rgMbid, alb.key);
+      const rgYear = extractValidReleaseYear(meta.year || meta.firstReleaseDate);
+      if (rgYear !== null && !rgTarget.releaseYear) {
+        rgTarget.releaseYear = rgYear;
+      }
+      if (meta.firstReleaseDate && !rgTarget.firstReleaseDate) {
+        rgTarget.firstReleaseDate = meta.firstReleaseDate;
+      }
+      if (Array.isArray(meta.genres) && meta.genres.length > 0) {
+        mergeTagListIntoMeta(rgTarget.genres, meta.genres);
+      }
+      const rgUserTags = Array.isArray(meta.userTags)
+        ? meta.userTags
+        : (Array.isArray(meta.tags) ? meta.tags : []);
+      if (rgUserTags.length > 0) {
+        mergeTagListIntoMeta(rgTarget.tags, rgUserTags);
+      }
+      if (alb.artistKey) {
+        if (rgYear !== null) {
+          recordArtistReleaseYear(alb.artistKey, rgYear);
         }
-        if (artistMetaByKey[alb.artistKey].tags.length === 0) {
-          artistMetaByKey[alb.artistKey].tags = meta.tags.slice(0, 8);
-        }
-        if (!artistMetaByKey[alb.artistKey].year && meta.year) {
-          artistMetaByKey[alb.artistKey].year = meta.year;
+        const aMeta = ensureArtistMeta(alb.artistKey, null);
+        if (!hasAnyDirectTags(aMeta) && hasAnyDirectTags(rgTarget)) {
+          mergeTagListIntoMeta(aMeta.genres, rgTarget.genres);
+          mergeTagListIntoMeta(aMeta.tags, rgTarget.tags);
         }
       }
     }
   }
 
-  // Supplementary Deezer genre/year fallback for top artists lacking MB tags
+  // Step 5.5 — Deezer genreMap + getArtistAlbums fallback for artists missing genre tags or release years
+  const dzGenreMap = deezer.getGenreMap(ctx, { bypassCache: bypassCache });
+
+  function extractDeezerAlbumGenres(dzAlb) {
+    const out = [];
+    const seen = new Set();
+    if (!dzAlb || typeof dzAlb !== 'object') {
+      return out;
+    }
+    if (dzAlb.genreId && dzGenreMap[String(dzAlb.genreId)]) {
+      const mapped = cleanString(dzGenreMap[String(dzAlb.genreId)]);
+      if (mapped && mapped.toLowerCase() !== 'all' && !seen.has(mapped.toLowerCase())) {
+        seen.add(mapped.toLowerCase());
+        out.push(mapped);
+      }
+    }
+    if (Array.isArray(dzAlb.genres)) {
+      for (let i = 0; i < dzAlb.genres.length; i += 1) {
+        const g = cleanString(dzAlb.genres[i]);
+        if (g && g.toLowerCase() !== 'all' && !seen.has(g.toLowerCase())) {
+          seen.add(g.toLowerCase());
+          out.push(g);
+        }
+      }
+    }
+    return out;
+  }
+
+  function enrichArtistFromDeezerAlbums(artistKey, artistName, existingDzId, fetchDetailIfNeeded) {
+    const dzAlbs = deezer.getArtistAlbums(ctx, artistName, 4, {
+      recordType: 'album',
+      artistId: existingDzId || undefined,
+    });
+    if (!Array.isArray(dzAlbs) || dzAlbs.length === 0) {
+      return dzAlbs || [];
+    }
+    const aMeta = ensureArtistMeta(artistKey, null);
+    const collectedGenres = [];
+    const seenG = new Set();
+
+    for (let j = 0; j < dzAlbs.length; j += 1) {
+      const dzAlb = dzAlbs[j];
+      if (!aMeta.deezerArtistId && dzAlb.artistId) {
+        aMeta.deezerArtistId = String(dzAlb.artistId);
+      }
+      const albYear = extractValidReleaseYear(dzAlb.year || dzAlb.releaseDate);
+      if (albYear !== null) {
+        recordArtistReleaseYear(artistKey, albYear);
+      }
+      const albGenres = extractDeezerAlbumGenres(dzAlb);
+      for (let g = 0; g < albGenres.length; g += 1) {
+        const low = albGenres[g].toLowerCase();
+        if (!seenG.has(low)) {
+          seenG.add(low);
+          collectedGenres.push(albGenres[g]);
+        }
+      }
+      if (dzAlb.title) {
+        const albKey = keys.registerAlbum(dzAlb.title, artistKey, null);
+        if (albKey) {
+          const rgTarget = ensureRgMeta(null, albKey);
+          if (albYear !== null && !rgTarget.releaseYear) {
+            rgTarget.releaseYear = albYear;
+            if (!rgTarget.firstReleaseDate && dzAlb.releaseDate) {
+              rgTarget.firstReleaseDate = dzAlb.releaseDate;
+            }
+          }
+          for (let g = 0; g < albGenres.length; g += 1) {
+            if (rgTarget.deezerGenres.indexOf(albGenres[g]) === -1) {
+              rgTarget.deezerGenres.push(albGenres[g]);
+            }
+          }
+        }
+      }
+    }
+
+    // If genreMap didn't resolve any genre on album list, fetch /album/{id} directly (no redundant searchAlbum!)
+    if (collectedGenres.length === 0 && fetchDetailIfNeeded && dzAlbs[0] && dzAlbs[0].albumId) {
+      const dzDetail = deezer.getAlbumById(ctx, dzAlbs[0].albumId);
+      if (dzDetail) {
+        const detailYear = extractValidReleaseYear(dzDetail.year || dzDetail.releaseDate);
+        if (detailYear !== null) {
+          recordArtistReleaseYear(artistKey, detailYear);
+        }
+        const detailGenres = extractDeezerAlbumGenres(dzDetail);
+        for (let g = 0; g < detailGenres.length; g += 1) {
+          const low = detailGenres[g].toLowerCase();
+          if (!seenG.has(low)) {
+            seenG.add(low);
+            collectedGenres.push(detailGenres[g]);
+          }
+        }
+      }
+    }
+
+    for (let g = 0; g < collectedGenres.length; g += 1) {
+      if (aMeta.deezerGenres.indexOf(collectedGenres[g]) === -1) {
+        aMeta.deezerGenres.push(collectedGenres[g]);
+      }
+    }
+    return dzAlbs;
+  }
+
   let dzFallbackCount = 0;
-  for (let i = 0; i < Math.min(rankedUserArtists.length, 12) && dzFallbackCount < 6; i += 1) {
+  for (let i = 0; i < Math.min(rankedUserArtists.length, 14) && dzFallbackCount < 8; i += 1) {
     const a = rankedUserArtists[i];
     const existing = artistMetaByKey[a.key];
-    if (existing && existing.tags && existing.tags.length > 0) {
+    const hasTags = hasAnyDirectTags(existing);
+    const hasYears = Boolean(artistReleaseYears[a.key] && artistReleaseYears[a.key].length > 0);
+    if (hasTags && (hasYears || i >= 8)) {
       continue;
     }
     dzFallbackCount += 1;
-    const dzAlbs = deezer.getArtistAlbums(ctx, a.name, 2, { recordType: 'album' });
-    if (dzAlbs.length > 0) {
-      const dzDetail = deezer.searchAlbum(
-        ctx,
-        { title: dzAlbs[0].title, artist: a.name },
-        { fetchDetails: true }
-      );
-      if (dzDetail) {
-        if (!artistMetaByKey[a.key]) {
-          artistMetaByKey[a.key] = { tags: [], genres: [], year: null, mbid: a.mbid };
-        }
-        if (Array.isArray(dzDetail.genres) && dzDetail.genres.length > 0) {
-          artistMetaByKey[a.key].genres = dzDetail.genres;
-        }
-        if (!artistMetaByKey[a.key].year && dzDetail.year) {
-          artistMetaByKey[a.key].year = dzDetail.year;
-        }
-      }
-    }
+    enrichArtistFromDeezerAlbums(
+      a.key,
+      a.name,
+      existing && existing.deezerArtistId ? existing.deezerArtistId : null,
+      !hasTags
+    );
   }
 
-  // 7. Build artist feature documents & TF-IDF vectors
+  // Step 5.6 — Honest Era Extraction Helper (NEVER use artist.beginYear for Person!)
+  function getArtistHonestReleaseYears(artistKey) {
+    const actual = artistReleaseYears[artistKey];
+    if (Array.isArray(actual) && actual.length > 0) {
+      return actual;
+    }
+    const meta = artistMetaByKey[artistKey];
+    if (
+      meta &&
+      typeof meta.type === 'string' &&
+      meta.type.toLowerCase() === 'group' &&
+      meta.beginYear
+    ) {
+      const y = extractValidReleaseYear(meta.beginYear);
+      if (y !== null) {
+        return [y];
+      }
+    }
+    return [];
+  }
+
+  // 6. Build Pure Musical Feature Documents & Block-Normalized Vectors (ZERO PPMI inheritance, ZERO co:*!)
   const featureDocs = [];
   const entityTagsForNaming = Object.create(null);
+  const entityYearsForNaming = Object.create(null);
+  const seenFeatureIds = new Set();
 
-  function addArtistFeatureDoc(artistKey, metaObj, coArtistMap, inheritedTagMap) {
-    const tags = metaObj && Array.isArray(metaObj.tags) ? metaObj.tags : [];
-    const genres = metaObj && Array.isArray(metaObj.genres) ? metaObj.genres : [];
-    const year = metaObj && metaObj.year ? metaObj.year : null;
+  function buildArtistRawDoc(artistKey) {
+    const meta = artistMetaByKey[artistKey] || null;
+    if (!meta || !hasAnyDirectTags(meta)) {
+      return {};
+    }
+    const years = getArtistHonestReleaseYears(artistKey);
+    const medianYr = computeMedianYear(years);
+    const nameForScript =
+      (keys.artistKeyToName[artistKey] || '') +
+      ' ' +
+      (Array.isArray(artistSampleTitles[artistKey]) ? artistSampleTitles[artistKey].join(' ') : '');
 
-    const mergedTags = {};
-    for (let i = 0; i < tags.length; i += 1) {
-      const t = tags[i];
-      if (typeof t === 'string') {
-        const tok = vectors.normalizeToken(t);
-        if (tok) {
-          mergedTags[tok] = (mergedTags[tok] || 0) + 1;
-        }
-      } else if (t && typeof t === 'object' && t.name) {
-        const tok = vectors.normalizeToken(t.name);
-        const w = Number.isFinite(Number(t.count)) && Number(t.count) > 0 ? Math.log1p(Number(t.count)) : 1;
-        if (tok) {
-          mergedTags[tok] = (mergedTags[tok] || 0) + w;
-        }
-      }
-    }
-    for (let i = 0; i < genres.length; i += 1) {
-      const tok = vectors.normalizeToken(genres[i]);
-      if (tok) {
-        mergedTags[tok] = (mergedTags[tok] || 0) + 1.2;
-      }
-    }
-    if (inheritedTagMap && typeof inheritedTagMap === 'object') {
-      const iKeys = Object.keys(inheritedTagMap);
-      for (let i = 0; i < iKeys.length; i += 1) {
-        const k = iKeys[i];
-        mergedTags[k] = (mergedTags[k] || 0) + inheritedTagMap[k] * 0.65;
-      }
-    }
-
-    const rawVec = vectors.buildEntityFeatures({
-      tags: mergedTags,
-      year: year,
-      coArtists: coArtistMap || {},
+    return vectors.buildEntityFeatureDoc({
+      genres: meta.genres,
+      tags: meta.tags,
+      deezerGenres: meta.deezerGenres,
+      releaseYear: medianYr,
+      area: meta.area || null,
+      textForScript: nameForScript.trim() || null,
     });
-
-    // Guarantee non-empty vector for every artist (fallback to self-identity token)
-    if (Object.keys(rawVec).length === 0) {
-      rawVec['co:' + artistKey] = 1;
-    }
-
-    featureDocs.push({ id: artistKey, tokens: rawVec });
-
-    // Record clean tags + decade for cluster naming
-    const namingTags = {};
-    const tKeys = Object.keys(mergedTags);
-    for (let i = 0; i < tKeys.length; i += 1) {
-      namingTags[tKeys[i]] = mergedTags[tKeys[i]];
-    }
-    const decadeTok = vectors.yearToDecade(year);
-    if (decadeTok) {
-      namingTags[decadeTok] = 1;
-    }
-    entityTagsForNaming[artistKey] = namingTags;
   }
 
-  // User artists first
+  function registerArtistDocForVectorization(artistKey) {
+    if (!artistKey || seenFeatureIds.has(artistKey)) {
+      return;
+    }
+    seenFeatureIds.add(artistKey);
+    const rawDoc = buildArtistRawDoc(artistKey);
+    featureDocs.push({ id: artistKey, tokens: rawDoc });
+
+    const meta = artistMetaByKey[artistKey];
+    if (meta && hasAnyDirectTags(meta)) {
+      const canonNames = extractCanonicalTagNames(meta);
+      if (canonNames.length > 0) {
+        const namingMap = {};
+        for (let t = 0; t < canonNames.length; t += 1) {
+          namingMap[canonNames[t]] = (namingMap[canonNames[t]] || 0) + 1;
+        }
+        entityTagsForNaming[artistKey] = namingMap;
+      }
+    }
+    const honestYears = getArtistHonestReleaseYears(artistKey);
+    if (honestYears.length > 0) {
+      entityYearsForNaming[artistKey] = honestYears.slice();
+    }
+  }
+
   for (let i = 0; i < rankedUserArtists.length; i += 1) {
-    const a = rankedUserArtists[i];
-    const coMap = {};
-    const ppmiRow = artistPpmi[a.key];
-    if (ppmiRow) {
-      const nKeys = Object.keys(ppmiRow);
-      for (let j = 0; j < nKeys.length; j += 1) {
-        coMap[nKeys[j]] = ppmiRow[nKeys[j]];
-      }
-    }
-    // If an artist has no direct tags, inherit lightly from strongest PPMI neighbors that have tags
-    let inherited = null;
-    const directMeta = artistMetaByKey[a.key];
-    if ((!directMeta || (directMeta.tags.length === 0 && directMeta.genres.length === 0)) && ppmiRow) {
-      inherited = {};
-      const nKeys = Object.keys(ppmiRow);
-      for (let j = 0; j < nKeys.length; j += 1) {
-        const nMeta = artistMetaByKey[nKeys[j]];
-        if (nMeta && Array.isArray(nMeta.tags)) {
-          for (let t = 0; t < Math.min(nMeta.tags.length, 5); t += 1) {
-            const tagObj = nMeta.tags[t];
-            const tok = vectors.normalizeToken(typeof tagObj === 'string' ? tagObj : tagObj.name);
-            if (tok) {
-              inherited[tok] = (inherited[tok] || 0) + Math.min(1, ppmiRow[nKeys[j]] / 3);
-            }
-          }
-        }
-      }
-    }
-    addArtistFeatureDoc(a.key, directMeta, coMap, inherited);
+    registerArtistDocForVectorization(rankedUserArtists[i].key);
+  }
+  // Also vectorize any collaborator / CF artists already enriched in artistMetaByKey
+  const enrichedArtistKeys = Object.keys(artistMetaByKey);
+  for (let i = 0; i < enrichedArtistKeys.length; i += 1) {
+    registerArtistDocForVectorization(enrichedArtistKeys[i]);
   }
 
-  // Similar artists (inherit seed artist tags & co-artist links so they live in the exact same vector space)
-  const seenFeatureIds = new Set(
-    featureDocs.map(function (d) {
-      return d.id;
-    })
-  );
-  for (let i = 0; i < similarArtists.length; i += 1) {
-    const sim = similarArtists[i];
-    const simKey = keys.registerArtist(sim.artistName, sim.artistMbid);
-    if (!simKey || seenFeatureIds.has(simKey)) {
-      continue;
+  const blockTfidf = vectors.buildBlockNormalizedVectors(featureDocs, {
+    sublinearTf: true,
+    maxDfRatio: 0.85,
+  });
+  const entityVectors = blockTfidf.vectors;
+  const globalTagDf = blockTfidf.df;
+  const globalIdf = blockTfidf.idf;
+  const idfDocCount = Math.max(1, blockTfidf.docCount);
+
+  function getArtistVector(artistKey) {
+    if (artistKey && entityVectors[artistKey] && vectors.hasGenreFeatures(entityVectors[artistKey])) {
+      return entityVectors[artistKey];
     }
-    seenFeatureIds.add(simKey);
-    const coMap = {};
-    const inherited = {};
-    const refs = Array.isArray(sim.referenceMbids) ? sim.referenceMbids : [];
-    for (let r = 0; r < refs.length; r += 1) {
-      const refMbid = String(refs[r]).toLowerCase();
-      const refKey = artistMbidToKey[refMbid] || refMbid;
-      coMap[refKey] = sim.score || 0.7;
-      const refMeta = artistMetaByKey[refKey] || artistMetaByKey[refMbid];
-      if (refMeta) {
-        if (Array.isArray(refMeta.tags)) {
-          for (let t = 0; t < Math.min(refMeta.tags.length, 6); t += 1) {
-            const tagObj = refMeta.tags[t];
-            const tok = vectors.normalizeToken(typeof tagObj === 'string' ? tagObj : tagObj.name);
-            if (tok) {
-              inherited[tok] = (inherited[tok] || 0) + (sim.score || 0.7);
-            }
-          }
+    return {};
+  }
+
+  // Helper: Build track-level / collaborator-blended vector (NEVER falls back to globalUserCentroid!)
+  function buildTrackVector(params) {
+    const p = params || {};
+    const primaryVec = getArtistVector(p.artistKey);
+
+    // Collaborator blending: 0.70 primary + 0.30 featured artists when known
+    let artistVec = primaryVec;
+    const featVecs = [];
+    if (Array.isArray(p.artistMbids) && p.artistMbids.length > 1) {
+      for (let i = 1; i < p.artistMbids.length; i += 1) {
+        const fMbid = String(p.artistMbids[i] || '').toLowerCase();
+        const fKey = artistMbidToKey[fMbid] || fMbid;
+        const fv = getArtistVector(fKey);
+        if (vectors.hasGenreFeatures(fv)) {
+          featVecs.push(fv);
         }
-        if (Array.isArray(refMeta.genres)) {
-          for (let g = 0; g < refMeta.genres.length; g += 1) {
-            const tok = vectors.normalizeToken(refMeta.genres[g]);
-            if (tok) {
-              inherited[tok] = (inherited[tok] || 0) + (sim.score || 0.7);
-            }
-          }
+      }
+    } else if (Array.isArray(p.artistCredits) && p.artistCredits.length > 1) {
+      for (let i = 1; i < p.artistCredits.length; i += 1) {
+        const cred = p.artistCredits[i];
+        if (!cred) {
+          continue;
+        }
+        const fKey = keys.registerArtist(cred.name || '', cred.mbid || null);
+        const fv = getArtistVector(fKey);
+        if (vectors.hasGenreFeatures(fv)) {
+          featVecs.push(fv);
         }
       }
     }
-    addArtistFeatureDoc(simKey, artistMetaByKey[simKey] || null, coMap, inherited);
+    if (featVecs.length > 0) {
+      const featCentroid = vectors.centroid(featVecs);
+      if (vectors.hasGenreFeatures(primaryVec) && vectors.hasGenreFeatures(featCentroid)) {
+        artistVec = vectors.blendVectors([
+          { vec: primaryVec, weight: 0.7 },
+          { vec: featCentroid, weight: 0.3 },
+        ]);
+      } else if (!vectors.hasGenreFeatures(primaryVec) && vectors.hasGenreFeatures(featCentroid)) {
+        artistVec = featCentroid;
+      }
+    }
+
+    const recMeta = p.recordingMbid ? recordingMetaByMbid[String(p.recordingMbid).toLowerCase()] : null;
+    const rgMbid = p.releaseGroupMbid
+      ? String(p.releaseGroupMbid).toLowerCase()
+      : (recMeta && recMeta.releaseGroupMbid ? String(recMeta.releaseGroupMbid).toLowerCase() : null);
+    const rgMeta = (rgMbid && rgMetaByMbid[rgMbid]) || (p.albumKey && albumMetaByKey[p.albumKey]) || null;
+
+    const trackReleaseYear =
+      extractValidReleaseYear(p.releaseYear) ||
+      (recMeta ? extractValidReleaseYear(recMeta.releaseYear) : null) ||
+      (rgMeta ? extractValidReleaseYear(rgMeta.releaseYear || rgMeta.firstReleaseDate) : null);
+
+    const scriptText = ((p.title || '') + ' ' + (p.artistName || '')).trim() || null;
+
+    // Recording-level vector (if recording has own tags)
+    let recVec = {};
+    if (recMeta && Array.isArray(recMeta.recordingTags) && recMeta.recordingTags.length > 0) {
+      const splitRec = splitTypedTags(recMeta.recordingTags);
+      const recDoc = vectors.buildEntityFeatureDoc({
+        genres: splitRec.genres,
+        tags: splitRec.tags,
+        releaseYear: trackReleaseYear,
+        bpm: p.bpm,
+        gain: p.gain,
+        textForScript: scriptText,
+      });
+      recVec = vectorizeDocWithIdf(recDoc, globalIdf, idfDocCount);
+    }
+
+    // Release-group / album-level vector (if album/RG has own tags/genres)
+    let rgVec = {};
+    if (rgMeta && hasAnyDirectTags(rgMeta)) {
+      const rgDoc = vectors.buildEntityFeatureDoc({
+        genres: rgMeta.genres,
+        tags: rgMeta.tags,
+        deezerGenres: rgMeta.deezerGenres,
+        releaseYear: trackReleaseYear || extractValidReleaseYear(rgMeta.releaseYear || rgMeta.firstReleaseDate),
+        bpm: p.bpm,
+        gain: p.gain,
+        textForScript: scriptText,
+      });
+      rgVec = vectorizeDocWithIdf(rgDoc, globalIdf, idfDocCount);
+    }
+
+    const hasRec = vectors.hasGenreFeatures(recVec);
+    const hasRg = vectors.hasGenreFeatures(rgVec);
+    const hasArt = vectors.hasGenreFeatures(artistVec);
+
+    if (hasRec && hasRg && hasArt) {
+      return vectors.blendVectors([
+        { vec: recVec, weight: 0.5 },
+        { vec: rgVec, weight: 0.3 },
+        { vec: artistVec, weight: 0.2 },
+      ]);
+    }
+    if (hasRec && hasArt) {
+      return vectors.blendVectors([
+        { vec: recVec, weight: 0.65 },
+        { vec: artistVec, weight: 0.35 },
+      ]);
+    }
+    if (hasRec && hasRg) {
+      return vectors.blendVectors([
+        { vec: recVec, weight: 0.6 },
+        { vec: rgVec, weight: 0.4 },
+      ]);
+    }
+    if (hasRec) {
+      return recVec;
+    }
+    if (hasRg && hasArt) {
+      return vectors.blendVectors([
+        { vec: rgVec, weight: 0.55 },
+        { vec: artistVec, weight: 0.45 },
+      ]);
+    }
+    if (hasRg) {
+      return rgVec;
+    }
+    if (hasArt) {
+      // If track has explicit releaseYear or audio features (bpm/gain), reflect them cleanly
+      const aMeta = p.artistKey ? artistMetaByKey[p.artistKey] : null;
+      if (aMeta && hasAnyDirectTags(aMeta) && (trackReleaseYear !== null || Number.isFinite(p.bpm) || Number.isFinite(p.gain))) {
+        const trackArtDoc = vectors.buildEntityFeatureDoc({
+          genres: aMeta.genres,
+          tags: aMeta.tags,
+          deezerGenres: aMeta.deezerGenres,
+          releaseYear: trackReleaseYear || computeMedianYear(getArtistHonestReleaseYears(p.artistKey)),
+          area: aMeta.area || null,
+          bpm: p.bpm,
+          gain: p.gain,
+          textForScript: scriptText,
+        });
+        const rebuilt = vectorizeDocWithIdf(trackArtDoc, globalIdf, idfDocCount);
+        if (vectors.hasGenreFeatures(rebuilt)) {
+          if (featVecs.length > 0) {
+            return vectors.blendVectors([
+              { vec: rebuilt, weight: 0.7 },
+              { vec: vectors.centroid(featVecs), weight: 0.3 },
+            ]);
+          }
+          return rebuilt;
+        }
+      }
+      return artistVec;
+    }
+    return {};
   }
 
-  const tfidf = vectors.buildTfIdfVectors(featureDocs);
-  const entityVectors = tfidf.vectors;
-  const globalTagDf = tfidf.df;
+  function buildAlbumVector(albKey, artistKey, rgMbid, dzGenres, releaseYear, title) {
+    const artistVec = getArtistVector(artistKey);
+    const rgMeta = (rgMbid && rgMetaByMbid[String(rgMbid).toLowerCase()]) || (albKey && albumMetaByKey[albKey]) || null;
+    const mergedDzGenres = [];
+    if (rgMeta && Array.isArray(rgMeta.deezerGenres)) {
+      for (let i = 0; i < rgMeta.deezerGenres.length; i += 1) {
+        mergedDzGenres.push(rgMeta.deezerGenres[i]);
+      }
+    }
+    if (Array.isArray(dzGenres)) {
+      for (let i = 0; i < dzGenres.length; i += 1) {
+        if (mergedDzGenres.indexOf(dzGenres[i]) === -1) {
+          mergedDzGenres.push(dzGenres[i]);
+        }
+      }
+    }
 
-  // Overall user taste centroid (for fallbacks when a circadian slot is empty)
+    let rgVec = {};
+    if ((rgMeta && hasAnyDirectTags(rgMeta)) || mergedDzGenres.length > 0) {
+      const rgDoc = vectors.buildEntityFeatureDoc({
+        genres: rgMeta ? rgMeta.genres : [],
+        tags: rgMeta ? rgMeta.tags : [],
+        deezerGenres: mergedDzGenres,
+        releaseYear: extractValidReleaseYear(releaseYear) || (rgMeta ? extractValidReleaseYear(rgMeta.releaseYear || rgMeta.firstReleaseDate) : null),
+        textForScript: title || null,
+      });
+      rgVec = vectorizeDocWithIdf(rgDoc, globalIdf, idfDocCount);
+    }
+
+    if (vectors.hasGenreFeatures(rgVec) && vectors.hasGenreFeatures(artistVec)) {
+      return vectors.blendVectors([
+        { vec: rgVec, weight: 0.55 },
+        { vec: artistVec, weight: 0.45 },
+      ]);
+    }
+    if (vectors.hasGenreFeatures(rgVec)) {
+      return rgVec;
+    }
+    return artistVec;
+  }
+
+  // Precompute album vectors for user albums so albumPpmi can also be content-gated
+  const albumEntityVectors = Object.create(null);
+  for (let i = 0; i < rankedUserAlbums.length; i += 1) {
+    const alb = rankedUserAlbums[i];
+    const v = buildAlbumVector(alb.key, alb.artistKey, alb.releaseGroupMbid, null, null, alb.title);
+    if (vectors.hasGenreFeatures(v)) {
+      albumEntityVectors[alb.key] = v;
+    }
+  }
+
+  // 7. Content-Gated Sliding-Window SPPMI Matrices (prevents cross-genre eclectic session leakage)
+  const artistPpmi = sessions.buildPpmiMatrix(userSessions, keys.resolveArtistKey, {
+    minCount: 2,
+    maxNeighbors: 25,
+    windowSize: 3,
+    distanceDecay: true,
+    shift: 0.5,
+    entityVectors: entityVectors,
+    minContentSimilarity: 0.15,
+  });
+  const albumPpmi = sessions.buildPpmiMatrix(userSessions, keys.resolveAlbumKey, {
+    minCount: 2,
+    maxNeighbors: 20,
+    windowSize: 3,
+    distanceDecay: true,
+    shift: 0.5,
+    entityVectors: albumEntityVectors,
+    minContentSimilarity: 0.15,
+  });
+
+  // Overall user taste centroid (ONLY for empty circadian-slot fallback — NEVER for candidates!)
   const allUserVecs = [];
   const allUserWeights = [];
   for (let i = 0; i < rankedUserArtists.length; i += 1) {
     const v = entityVectors[rankedUserArtists[i].key];
-    if (v && Object.keys(v).length > 0) {
+    if (vectors.hasGenreFeatures(v)) {
       allUserVecs.push(v);
       allUserWeights.push(Math.max(0.1, rankedUserArtists[i].decayedWeight));
     }
@@ -1580,20 +2525,19 @@ function trainModel(ctx, settings, options) {
       nowTs: nowTs,
     }
   );
-  // Ensure empty circadian slots fall back cleanly to global user centroid
   for (let i = 0; i < sessions.TIME_SLOTS.length; i += 1) {
     const slot = sessions.TIME_SLOTS[i];
-    if (!circadianProfile[slot] || Object.keys(circadianProfile[slot]).length === 0) {
+    if (!circadianProfile[slot] || !vectors.hasGenreFeatures(circadianProfile[slot])) {
       circadianProfile[slot] = globalUserCentroid;
     }
   }
 
-  // 9. Spherical K-Means Clustering & Discriminative Cluster Naming
+  // 9. Adaptive Outlier-Rejecting Spherical K-Means Clustering & Honest Era Naming
   const clusterItems = [];
   for (let i = 0; i < rankedUserArtists.length; i += 1) {
     const a = rankedUserArtists[i];
     const vec = entityVectors[a.key];
-    if (vec && Object.keys(vec).length > 0) {
+    if (vectors.hasGenreFeatures(vec)) {
       clusterItems.push({
         id: a.key,
         vector: vec,
@@ -1607,10 +2551,15 @@ function trainModel(ctx, settings, options) {
     maxIterations: 50,
     tolerance: 1e-4,
     seed: 42,
-    restarts: 3,
+    restarts: 5,
+    compressWeights: true,
+    minAssignSimilarity: MIN_CLUSTER_GENRE_SIMILARITY,
+    adaptive: true,
+    useGenreSimilarity: true,
   });
   const namedClusters = kmeans.nameClusters(kmResult.clusters, entityTagsForNaming, globalTagDf, {
     topTagCount: 4,
+    entityYears: entityYearsForNaming,
   });
 
   const clusters = kmResult.clusters.map(function (c, idx) {
@@ -1626,23 +2575,18 @@ function trainModel(ctx, settings, options) {
       title: named.title,
       topTags: named.topTags || [],
       decade: named.decade || null,
-      centroid: c.centroid || globalUserCentroid,
+      centroid: c.centroid || {},
       itemIds: c.itemIds || [],
+      inlierIds: c.inlierIds || c.itemIds || [],
       size: c.size || 0,
       totalWeight: c.totalWeight || 0,
+      coherence: c.coherence || 0,
     };
   });
 
-  // 10. Build Candidate Pools (Tracks & Albums)
+  // 10. Build Candidate Pools (Tracks & Albums) with Per-Cluster Expansion & Genre-Verified Discovery
   const trackCandidateMap = Object.create(null); // sig -> candidate
   const albumCandidateMap = Object.create(null); // sig -> candidate
-
-  function getArtistVectorOrFallback(artistKey, fallbackVec) {
-    if (artistKey && entityVectors[artistKey] && Object.keys(entityVectors[artistKey]).length > 0) {
-      return entityVectors[artistKey];
-    }
-    return fallbackVec || globalUserCentroid;
-  }
 
   function addTrackCandidate(cand) {
     if (!cand || !cand.name || !cand.artists) {
@@ -1657,7 +2601,6 @@ function trainModel(ctx, settings, options) {
       trackCandidateMap[sig] = cand;
       return;
     }
-    // Merge stronger metadata & signals into existing candidate
     if (!existing.deezer_id && cand.deezer_id) {
       existing.id = cand.id;
       existing.deezer_id = cand.deezer_id;
@@ -1668,7 +2611,17 @@ function trainModel(ctx, settings, options) {
       existing.album_id = cand.album_id || existing.album_id;
       existing.artist_id = cand.artist_id || existing.artist_id;
       existing.release_date = cand.release_date || existing.release_date;
+      existing.releaseYear = existing.releaseYear || cand.releaseYear || null;
       existing.preview_url = cand.preview_url || existing.preview_url;
+    }
+    if (!vectors.hasGenreFeatures(existing.vector) && vectors.hasGenreFeatures(cand.vector)) {
+      existing.vector = cand.vector;
+    }
+    if (!existing.releaseYear && cand.releaseYear) {
+      existing.releaseYear = cand.releaseYear;
+    }
+    if (!existing.release_date && cand.release_date) {
+      existing.release_date = cand.release_date;
     }
     existing.cfScore = Math.max(existing.cfScore || 0, cand.cfScore || 0);
     if (cand.isDiscovery === false) {
@@ -1676,19 +2629,31 @@ function trainModel(ctx, settings, options) {
     }
   }
 
-  // 10a. User history tracks (familiar anchor tracks)
-  const sortedHistoryTracks = Object.keys(trackPlayStats)
-    .map(function (k) {
-      return trackPlayStats[k];
-    })
-    .sort(function (a, b) {
-      return b.decayedWeight - a.decayedWeight;
-    });
-
+  // 10a. User history tracks (familiar anchor tracks with track-level vectors & actual release years)
   const maxHistoryTracks = Math.min(sortedHistoryTracks.length, 160);
   for (let i = 0; i < maxHistoryTracks; i += 1) {
     const t = sortedHistoryTracks[i];
-    const caaCover = t.releaseGroupMbid ? musicbrainz.getCoverArtUrl(t.releaseGroupMbid, 500) : '';
+    const recMeta = t.recordingMbid ? recordingMetaByMbid[String(t.recordingMbid).toLowerCase()] : null;
+    const rgMbid = t.releaseGroupMbid || (recMeta && recMeta.releaseGroupMbid) || null;
+    const rgMeta = (rgMbid && rgMetaByMbid[String(rgMbid).toLowerCase()]) || (t.albumKey && albumMetaByKey[t.albumKey]) || null;
+    const relYear =
+      (recMeta ? extractValidReleaseYear(recMeta.releaseYear) : null) ||
+      (rgMeta ? extractValidReleaseYear(rgMeta.releaseYear || rgMeta.firstReleaseDate) : null);
+    const relDate = (rgMeta && rgMeta.firstReleaseDate) || (relYear ? String(relYear) : '');
+    const caaCover = rgMbid ? musicbrainz.getCoverArtUrl(rgMbid, 500) : '';
+
+    const trackVec = buildTrackVector({
+      recordingMbid: t.recordingMbid,
+      releaseGroupMbid: rgMbid,
+      albumKey: t.albumKey,
+      artistKey: t.artistKey,
+      artistMbids: t.artistMbids,
+      artistCredits: t.artistCredits,
+      releaseYear: relYear,
+      title: t.trackName,
+      artistName: t.artistName,
+    });
+
     addTrackCandidate({
       id: makeTrackId({ recordingMbid: t.recordingMbid, artists: t.artistName, name: t.trackName }),
       trackKey: t.key,
@@ -1696,12 +2661,15 @@ function trainModel(ctx, settings, options) {
       albumKey: t.albumKey,
       name: t.trackName,
       artists: t.artistName,
-      album_name: t.albumName,
+      album_name: t.albumName || (recMeta && recMeta.releaseName) || '',
       cover_url: caaCover || '',
-      duration_ms: 0,
+      duration_ms: t.durationMs || (recMeta && recMeta.lengthMs) || 0,
+      isrc: t.isrc || '',
+      release_date: relDate,
+      releaseYear: relYear,
       recordingMbid: t.recordingMbid,
-      releaseGroupMbid: t.releaseGroupMbid,
-      vector: getArtistVectorOrFallback(t.artistKey),
+      releaseGroupMbid: rgMbid,
+      vector: trackVec,
       cfScore: Math.min(0.35, 0.12 + 0.08 * Math.log1p(t.decayedWeight)),
       playCount: t.playCount,
       isDiscovery: false,
@@ -1709,18 +2677,31 @@ function trainModel(ctx, settings, options) {
     });
   }
 
-  // 10b. ListenBrainz Collaborative Filtering recommendations
+  // 10b. ListenBrainz Collaborative Filtering recommendations (enriched via LB bulk recording metadata!)
   let cfMbResolved = 0;
   for (let i = 0; i < cfRecs.length; i += 1) {
     const rec = cfRecs[i];
-    let trackName = cleanString(rec.trackName || '');
-    let artistName = cleanString(rec.artistName || '');
-    let releaseName = cleanString(rec.releaseName || '');
-    let releaseGroupMbid = rec.releaseGroupMbid || null;
+    const recMeta = rec.recordingMbid ? recordingMetaByMbid[String(rec.recordingMbid).toLowerCase()] : null;
+
+    let trackName = cleanString(rec.trackName || (recMeta && recMeta.name) || '');
+    let artistName = cleanString(
+      rec.artistName ||
+        (recMeta && Array.isArray(recMeta.artists) && recMeta.artists.length > 0 ? recMeta.artists[0].name : '')
+    );
+    let releaseName = cleanString(rec.releaseName || (recMeta && recMeta.releaseName) || '');
+    let releaseGroupMbid = rec.releaseGroupMbid || (recMeta && recMeta.releaseGroupMbid) || null;
     let isrc = '';
-    let durationMs = 0;
+    let durationMs = (recMeta && recMeta.lengthMs) || 0;
+    let relYear = recMeta ? extractValidReleaseYear(recMeta.releaseYear) : null;
     let coverUrl = releaseGroupMbid ? musicbrainz.getCoverArtUrl(releaseGroupMbid, 500) : '';
-    let recArtistMbid = Array.isArray(rec.artistMbids) && rec.artistMbids.length > 0 ? rec.artistMbids[0] : null;
+    let recArtistMbids = Array.isArray(rec.artistMbids) && rec.artistMbids.length > 0 ? rec.artistMbids.slice() : [];
+    if (recArtistMbids.length === 0 && recMeta && Array.isArray(recMeta.artists)) {
+      for (let raIdx = 0; raIdx < recMeta.artists.length; raIdx += 1) {
+        if (recMeta.artists[raIdx] && recMeta.artists[raIdx].mbid) {
+          recArtistMbids.push(recMeta.artists[raIdx].mbid);
+        }
+      }
+    }
 
     if ((!trackName || !artistName) && rec.recordingMbid && cfMbResolved < 5 && mbBudget.used < mbBudget.maxRequests) {
       cfMbResolved += 1;
@@ -1735,10 +2716,11 @@ function trainModel(ctx, settings, options) {
         releaseName = releaseName || mbRec.releaseGroupTitle || mbRec.releaseTitle || '';
         releaseGroupMbid = releaseGroupMbid || mbRec.releaseGroupMbid || null;
         isrc = mbRec.isrc || '';
-        durationMs = mbRec.lengthMs || 0;
+        durationMs = mbRec.lengthMs || durationMs;
+        relYear = relYear || extractValidReleaseYear(mbRec.firstReleaseDate || mbRec.year);
         coverUrl = mbRec.coverArtUrl || coverUrl || '';
-        if (!recArtistMbid && Array.isArray(mbRec.artistMbids) && mbRec.artistMbids.length > 0) {
-          recArtistMbid = mbRec.artistMbids[0];
+        if (recArtistMbids.length === 0 && Array.isArray(mbRec.artistMbids)) {
+          recArtistMbids = mbRec.artistMbids.slice();
         }
       }
     }
@@ -1747,10 +2729,22 @@ function trainModel(ctx, settings, options) {
       continue;
     }
 
-    const artistKey = keys.registerArtist(artistName, recArtistMbid);
+    const primaryMbid = recArtistMbids.length > 0 ? recArtistMbids[0] : null;
+    const artistKey = keys.registerArtist(artistName, primaryMbid);
     const albumKey = releaseName ? keys.registerAlbum(releaseName, artistKey, releaseGroupMbid) : null;
     const sig = buildTrackSignature(artistName, trackName);
     const isDisc = !knownTrackSigs.has(sig);
+
+    const trackVec = buildTrackVector({
+      recordingMbid: rec.recordingMbid,
+      releaseGroupMbid: releaseGroupMbid,
+      albumKey: albumKey,
+      artistKey: artistKey,
+      artistMbids: recArtistMbids,
+      releaseYear: relYear,
+      title: trackName,
+      artistName: artistName,
+    });
 
     addTrackCandidate({
       id: makeTrackId({ recordingMbid: rec.recordingMbid, artists: artistName, name: trackName }),
@@ -1763,9 +2757,11 @@ function trainModel(ctx, settings, options) {
       cover_url: coverUrl || '',
       duration_ms: durationMs,
       isrc: isrc,
+      release_date: relYear ? String(relYear) : '',
+      releaseYear: relYear,
       recordingMbid: rec.recordingMbid || null,
       releaseGroupMbid: releaseGroupMbid,
-      vector: getArtistVectorOrFallback(artistKey),
+      vector: trackVec,
       cfScore: clamp(Number(rec.score) || 0.6, 0.1, 1),
       playCount: isDisc ? 0 : 1,
       isDiscovery: isDisc,
@@ -1773,143 +2769,429 @@ function trainModel(ctx, settings, options) {
     });
   }
 
-  // 10c. Expand top similar artists via Deezer (tracks + albums for discovery)
-  const maxSimArtistsExpand = Math.min(similarArtists.length, 10);
-  for (let i = 0; i < maxSimArtistsExpand; i += 1) {
-    const sim = similarArtists[i];
-    const simKey = keys.registerArtist(sim.artistName, sim.artistMbid);
-    const simVec = getArtistVectorOrFallback(simKey);
-    const simScore = clamp(Number(sim.score) || 0.65, 0.25, 1);
+  // 10c. Per-Cluster Inlier Expansion (top 3 inlier artists per cluster via Deezer, passing deezerArtistId)
+  const expandedInlierArtists = new Set();
+  const expandedInlierAlbums = new Set();
 
-    const topTracks = deezer.getArtistTopTracks(ctx, sim.artistName, 4, { resolveIsrcs: false });
+  for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
+    const cl = clusters[cIdx];
+    const inliers = (cl.inlierIds || cl.itemIds || []).slice().sort(function (ka, kb) {
+      const wa = artistStats[ka] ? artistStats[ka].decayedWeight : 0;
+      const wb = artistStats[kb] ? artistStats[kb].decayedWeight : 0;
+      return wb - wa;
+    });
+
+    const topInliers = inliers.slice(0, 3);
+    for (let i = 0; i < topInliers.length; i += 1) {
+      const aKey = topInliers[i];
+      if (expandedInlierArtists.has(aKey)) {
+        continue;
+      }
+      expandedInlierArtists.add(aKey);
+      const aStat = artistStats[aKey];
+      const aName = (aStat && aStat.name) || keys.artistKeyToName[aKey];
+      if (!aName) {
+        continue;
+      }
+      const aMeta = artistMetaByKey[aKey];
+      const dzArtistId = aMeta && aMeta.deezerArtistId ? aMeta.deezerArtistId : undefined;
+
+      const dzTracks = deezer.getArtistTopTracks(ctx, aName, 5, {
+        resolveIsrcs: false,
+        artistId: dzArtistId,
+      });
+      for (let t = 0; t < dzTracks.length; t += 1) {
+        const dzTrk = dzTracks[t];
+        if (aMeta && !aMeta.deezerArtistId && dzTrk.artistId) {
+          aMeta.deezerArtistId = String(dzTrk.artistId);
+        }
+        const sig = buildTrackSignature(dzTrk.artistName || aName, dzTrk.title);
+        const isDisc = !knownTrackSigs.has(sig);
+        const albKey = dzTrk.albumTitle ? keys.registerAlbum(dzTrk.albumTitle, aKey, null) : null;
+        const trkYear = extractValidReleaseYear(dzTrk.year || dzTrk.releaseDate);
+        if (trkYear !== null) {
+          recordArtistReleaseYear(aKey, trkYear);
+        }
+        const trkVec = buildTrackVector({
+          albumKey: albKey,
+          artistKey: aKey,
+          releaseYear: trkYear,
+          bpm: dzTrk.bpm,
+          gain: dzTrk.gain,
+          title: dzTrk.title,
+          artistName: dzTrk.artistName || aName,
+        });
+        addTrackCandidate({
+          id: 'track:dz:' + dzTrk.deezerId,
+          deezer_id: dzTrk.deezerId,
+          trackKey: 'track:dz:' + dzTrk.deezerId,
+          artistKey: aKey,
+          albumKey: albKey,
+          name: dzTrk.title,
+          artists: dzTrk.artists || dzTrk.artistName || aName,
+          album_name: dzTrk.albumTitle || '',
+          album_id: dzTrk.albumId ? 'album:dz:' + dzTrk.albumId : '',
+          artist_id: dzTrk.artistId || '',
+          duration_ms: dzTrk.durationMs || 0,
+          cover_url: dzTrk.coverUrl || '',
+          isrc: dzTrk.isrc || '',
+          release_date: dzTrk.releaseDate || (trkYear ? String(trkYear) : ''),
+          releaseYear: trkYear,
+          preview_url: dzTrk.previewUrl || '',
+          explicit: Boolean(dzTrk.explicit),
+          vector: trkVec,
+          cfScore: isDisc ? 0.45 : 0.25,
+          playCount: isDisc ? 0 : 2,
+          isDiscovery: isDisc,
+          isNovel: isDisc,
+        });
+      }
+
+      // Expand Deezer albums for top 2 inliers per cluster
+      if (i < 2 && !expandedInlierAlbums.has(aKey)) {
+        expandedInlierAlbums.add(aKey);
+        const dzAlbums = deezer.getArtistAlbums(ctx, aName, 3, {
+          recordType: 'album',
+          artistId: (aMeta && aMeta.deezerArtistId) || dzArtistId,
+        });
+        for (let aIdx = 0; aIdx < dzAlbums.length; aIdx += 1) {
+          const dzAlb = dzAlbums[aIdx];
+          const albSig = buildAlbumSignature(dzAlb.artistName || aName, dzAlb.title);
+          if (!albSig || albumCandidateMap[albSig]) {
+            continue;
+          }
+          const albKey = keys.registerAlbum(dzAlb.title, aKey, null);
+          const knownPlays = albumPlayStats[albKey] ? albumPlayStats[albKey].playCount : 0;
+          const albYear = extractValidReleaseYear(dzAlb.year || dzAlb.releaseDate);
+          const albGenres = extractDeezerAlbumGenres(dzAlb);
+          const albVec = buildAlbumVector(albKey, aKey, null, albGenres, albYear, dzAlb.title);
+          albumCandidateMap[albSig] = {
+            id: 'album:dz:' + dzAlb.deezerId,
+            deezer_id: dzAlb.deezerId,
+            albumKey: albKey,
+            artistKey: aKey,
+            name: dzAlb.title,
+            artists: dzAlb.artistName || aName,
+            artist_id: dzAlb.artistId || '',
+            cover_url: dzAlb.coverUrl || '',
+            release_date: dzAlb.releaseDate || (albYear ? String(albYear) : ''),
+            total_tracks: dzAlb.trackCount || 0,
+            album_type: dzAlb.recordType || 'album',
+            vector: albVec,
+            cfScore: knownPlays === 0 ? 0.55 : 0.3,
+            playCount: knownPlays,
+            isNovel: knownPlays === 0,
+            novelty: knownPlays === 0 ? 0.72 : Math.exp(-0.35 * knownPlays),
+          };
+        }
+      }
+    }
+  }
+
+  // 10d. Per-Cluster Discovery Artists (LB Labs Similar Artists + Deezer Related) with VERIFIED OWN GENRES
+  // NEVER blindly copy seed tags onto similar artists!
+  const discoveryByKey = Object.create(null); // artistKey -> { key, name, mbid, deezerArtistId, score, targetClusters: Set }
+  const discoveryKeysOrder = [];
+
+  function registerDiscoveryCandidate(name, mbid, dzId, score, clusterIdx) {
+    const cleanName = cleanString(name || '');
+    if (!cleanName) {
+      return;
+    }
+    const key = keys.registerArtist(cleanName, mbid);
+    if (!key) {
+      return;
+    }
+    trackArtistMbid(key, mbid);
+    if (!discoveryByKey[key]) {
+      discoveryByKey[key] = {
+        key: key,
+        name: cleanName,
+        mbid: isUuid(mbid) ? mbid.toLowerCase() : (keys.artistKeyToMbid[key] || null),
+        deezerArtistId: dzId ? String(dzId) : null,
+        score: clamp(Number(score) || 0.65, 0.25, 1),
+        targetClusters: new Set([clusterIdx]),
+      };
+      discoveryKeysOrder.push(key);
+    } else {
+      discoveryByKey[key].score = Math.max(discoveryByKey[key].score, clamp(Number(score) || 0.65, 0.25, 1));
+      discoveryByKey[key].targetClusters.add(clusterIdx);
+      if (!discoveryByKey[key].mbid && isUuid(mbid)) {
+        discoveryByKey[key].mbid = mbid.toLowerCase();
+      }
+      if (!discoveryByKey[key].deezerArtistId && dzId) {
+        discoveryByKey[key].deezerArtistId = String(dzId);
+      }
+    }
+  }
+
+  const queriedLabsSeeds = new Set();
+  const queriedDzRelatedSeeds = new Set();
+
+  for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
+    const cl = clusters[cIdx];
+    const inliers = (cl.inlierIds || cl.itemIds || []).slice().sort(function (ka, kb) {
+      const wa = artistStats[ka] ? artistStats[ka].decayedWeight : 0;
+      const wb = artistStats[kb] ? artistStats[kb].decayedWeight : 0;
+      return wb - wa;
+    });
+
+    const clusterSeedMbids = [];
+    for (let i = 0; i < inliers.length && clusterSeedMbids.length < 2; i += 1) {
+      const aKey = inliers[i];
+      const mbid = (artistStats[aKey] && artistStats[aKey].mbid) || keys.artistKeyToMbid[aKey] || '';
+      if (isUuid(mbid) && !queriedLabsSeeds.has(mbid.toLowerCase())) {
+        queriedLabsSeeds.add(mbid.toLowerCase());
+        clusterSeedMbids.push(mbid.toLowerCase());
+      }
+    }
+
+    // Safe per-seed LB Labs similar artists (batch: false default prevents cross-seed poisoning)
+    if (clusterSeedMbids.length > 0) {
+      const sims = listenbrainz.fetchSimilarArtists(ctx, clusterSeedMbids, {
+        maxSeedArtists: 2,
+        limit: 8,
+        bypassCache: bypassCache,
+      });
+      for (let s = 0; s < Math.min(sims.length, 4); s += 1) {
+        const sim = sims[s];
+        registerDiscoveryCandidate(sim.artistName, sim.artistMbid, null, sim.score, cIdx);
+      }
+    }
+
+    // Deezer related artists for top 1 inlier seed per cluster (strict HTTP budget)
+    let dzRelAdded = 0;
+    for (let i = 0; i < inliers.length && dzRelAdded < 1; i += 1) {
+      const aKey = inliers[i];
+      if (queriedDzRelatedSeeds.has(aKey)) {
+        continue;
+      }
+      queriedDzRelatedSeeds.add(aKey);
+      const aName = (artistStats[aKey] && artistStats[aKey].name) || keys.artistKeyToName[aKey];
+      if (!aName) {
+        continue;
+      }
+      dzRelAdded += 1;
+      const aMeta = artistMetaByKey[aKey];
+      const rels = deezer.getArtistRelated(ctx, aName, 4, {
+        artistId: aMeta && aMeta.deezerArtistId ? aMeta.deezerArtistId : undefined,
+      });
+      for (let r = 0; r < rels.length; r += 1) {
+        const rel = rels[r];
+        registerDiscoveryCandidate(rel.name, null, rel.deezerId || rel.artistId, rel.score || 0.7, cIdx);
+      }
+    }
+  }
+
+  // Verify discovery artists' OWN metadata via LB artist bulk -> bounded Deezer albums+genreMap -> remaining MB budget
+  const discMbidsToVerify = [];
+  const seenDiscMbids = new Set();
+  for (let i = 0; i < discoveryKeysOrder.length; i += 1) {
+    const d = discoveryByKey[discoveryKeysOrder[i]];
+    if (d.mbid && !hasAnyDirectTags(artistMetaByKey[d.key]) && !seenDiscMbids.has(d.mbid)) {
+      seenDiscMbids.add(d.mbid);
+      discMbidsToVerify.push(d.mbid);
+    }
+  }
+  if (discMbidsToVerify.length > 0) {
+    const discBulkMap = listenbrainz.fetchArtistMetadataBulk(ctx, discMbidsToVerify, {
+      bypassCache: bypassCache,
+    });
+    const dbKeys = Object.keys(discBulkMap);
+    for (let i = 0; i < dbKeys.length; i += 1) {
+      applyLbBulkArtistMeta(discBulkMap[dbKeys[i]], null);
+    }
+  }
+
+  // Cap discovery artists processed & Deezer expansion calls to stay well within Mornye QuickJS timeout
+  const MAX_DISCOVERY_VERIFY = 12;
+  const MAX_DISCOVERY_EXPAND = 8;
+  const MAX_DISCOVERY_ALBUM_VERIFY = 6;
+  const MAX_DISCOVERY_ALBUMS_SHELF = 6;
+  const verifiedDiscoveryKeys = [];
+  const discoveryPrefetchedAlbums = Object.create(null);
+  let discAlbumVerifyCount = 0;
+
+  for (
+    let i = 0;
+    i < Math.min(discoveryKeysOrder.length, MAX_DISCOVERY_VERIFY) &&
+    verifiedDiscoveryKeys.length < MAX_DISCOVERY_EXPAND;
+    i += 1
+  ) {
+    const dKey = discoveryKeysOrder[i];
+    const disc = discoveryByKey[dKey];
+    let dMeta = artistMetaByKey[dKey];
+    if (dMeta && !dMeta.deezerArtistId && disc.deezerArtistId) {
+      dMeta.deezerArtistId = disc.deezerArtistId;
+    }
+
+    // Fallback 1: Bounded Deezer albums + genreMap for discovery artists without LB bulk tags
+    if (!hasAnyDirectTags(dMeta) && discAlbumVerifyCount < MAX_DISCOVERY_ALBUM_VERIFY) {
+      discAlbumVerifyCount += 1;
+      const dzAlbs = enrichArtistFromDeezerAlbums(
+        dKey,
+        disc.name,
+        disc.deezerArtistId || (dMeta && dMeta.deezerArtistId) || null,
+        false
+      );
+      if (Array.isArray(dzAlbs) && dzAlbs.length > 0) {
+        discoveryPrefetchedAlbums[dKey] = dzAlbs;
+      }
+      dMeta = artistMetaByKey[dKey];
+    }
+
+    // Fallback 2: Remaining MB budget if still lacking tags and has MBID
+    if (!hasAnyDirectTags(dMeta) && disc.mbid && mbBudget.used < mbBudget.maxRequests) {
+      const mbMeta = musicbrainz.getArtistMetadata(
+        ctx,
+        { mbid: disc.mbid, name: disc.name },
+        { budget: mbBudget }
+      );
+      if (mbMeta) {
+        dMeta = ensureArtistMeta(dKey, disc.mbid);
+        if (Array.isArray(mbMeta.genres) && mbMeta.genres.length > 0) {
+          mergeTagListIntoMeta(dMeta.genres, mbMeta.genres);
+        }
+        const uTags = Array.isArray(mbMeta.userTags)
+          ? mbMeta.userTags
+          : (Array.isArray(mbMeta.tags) ? mbMeta.tags : []);
+        if (uTags.length > 0) {
+          mergeTagListIntoMeta(dMeta.tags, uTags);
+        }
+        if (!dMeta.area && (mbMeta.area || mbMeta.country)) {
+          dMeta.area = mbMeta.area || mbMeta.country;
+        }
+        if (!dMeta.type && mbMeta.type) {
+          dMeta.type = mbMeta.type;
+        }
+        if (!dMeta.beginYear && mbMeta.beginYear) {
+          dMeta.beginYear = extractValidReleaseYear(mbMeta.beginYear);
+        }
+      }
+    }
+
+    // Build verified vector from discovery artist's OWN metadata (NEVER fabricate seed tags!)
+    let dVec = getArtistVector(dKey);
+    if (!vectors.hasGenreFeatures(dVec) && hasAnyDirectTags(dMeta)) {
+      const rawDoc = buildArtistRawDoc(dKey);
+      dVec = vectorizeDocWithIdf(rawDoc, globalIdf, idfDocCount);
+      if (vectors.hasGenreFeatures(dVec)) {
+        entityVectors[dKey] = dVec;
+        const canonNames = extractCanonicalTagNames(dMeta);
+        if (canonNames.length > 0) {
+          const nm = {};
+          for (let t = 0; t < canonNames.length; t += 1) {
+            nm[canonNames[t]] = (nm[canonNames[t]] || 0) + 1;
+          }
+          entityTagsForNaming[dKey] = nm;
+        }
+      }
+    }
+
+    if (!vectors.hasGenreFeatures(dVec)) {
+      continue;
+    }
+
+    // Gate: accept discovery artist ONLY if its OWN verified genreSimilarity >= 0.30 to at least one target cluster
+    let matchesTargetCluster = false;
+    disc.targetClusters.forEach(function (cIdx) {
+      if (clusters[cIdx] && vectors.genreSimilarity(dVec, clusters[cIdx].centroid) >= MIN_CLUSTER_GENRE_SIMILARITY) {
+        matchesTargetCluster = true;
+      }
+    });
+    if (!matchesTargetCluster) {
+      continue;
+    }
+
+    verifiedDiscoveryKeys.push(dKey);
+    const effectiveDzId = (dMeta && dMeta.deezerArtistId) || disc.deezerArtistId || undefined;
+
+    const topTracks = deezer.getArtistTopTracks(ctx, disc.name, 4, {
+      resolveIsrcs: false,
+      artistId: effectiveDzId,
+    });
     for (let t = 0; t < topTracks.length; t += 1) {
       const dzTrk = topTracks[t];
       const rankFactor = 1 - t * 0.08;
-      const sig = buildTrackSignature(dzTrk.artistName || sim.artistName, dzTrk.title);
+      const sig = buildTrackSignature(dzTrk.artistName || disc.name, dzTrk.title);
       const isDisc = !knownTrackSigs.has(sig);
-      const albKey = dzTrk.albumTitle ? keys.registerAlbum(dzTrk.albumTitle, simKey, null) : null;
+      const albKey = dzTrk.albumTitle ? keys.registerAlbum(dzTrk.albumTitle, dKey, null) : null;
+      const trkYear = extractValidReleaseYear(dzTrk.year || dzTrk.releaseDate);
+      const trkVec = buildTrackVector({
+        albumKey: albKey,
+        artistKey: dKey,
+        releaseYear: trkYear,
+        bpm: dzTrk.bpm,
+        gain: dzTrk.gain,
+        title: dzTrk.title,
+        artistName: dzTrk.artistName || disc.name,
+      });
 
       addTrackCandidate({
         id: 'track:dz:' + dzTrk.deezerId,
         deezer_id: dzTrk.deezerId,
         trackKey: 'track:dz:' + dzTrk.deezerId,
-        artistKey: simKey,
+        artistKey: dKey,
         albumKey: albKey,
         name: dzTrk.title,
-        artists: dzTrk.artists || dzTrk.artistName || sim.artistName,
+        artists: dzTrk.artists || dzTrk.artistName || disc.name,
         album_name: dzTrk.albumTitle || '',
         album_id: dzTrk.albumId ? 'album:dz:' + dzTrk.albumId : '',
         artist_id: dzTrk.artistId || '',
         duration_ms: dzTrk.durationMs || 0,
         cover_url: dzTrk.coverUrl || '',
         isrc: dzTrk.isrc || '',
-        release_date: dzTrk.releaseDate || '',
+        release_date: dzTrk.releaseDate || (trkYear ? String(trkYear) : ''),
+        releaseYear: trkYear,
         preview_url: dzTrk.previewUrl || '',
         explicit: Boolean(dzTrk.explicit),
-        vector: simVec,
-        cfScore: clamp(simScore * rankFactor, 0.2, 1),
+        vector: trkVec,
+        cfScore: clamp(disc.score * rankFactor, 0.2, 1),
         playCount: isDisc ? 0 : 1,
         isDiscovery: isDisc,
         isNovel: isDisc,
       });
     }
 
-    // Albums from similar artists for discovery & weekly shelves
-    if (i < 8) {
-      const dzAlbums = deezer.getArtistAlbums(ctx, sim.artistName, 3, { recordType: 'album' });
-      for (let aIdx = 0; aIdx < dzAlbums.length; aIdx += 1) {
+    // Albums from verified discovery artists for weekly & deep discovery shelves (bounded)
+    if (verifiedDiscoveryKeys.length <= MAX_DISCOVERY_ALBUMS_SHELF) {
+      const dzAlbums =
+        discoveryPrefetchedAlbums[dKey] ||
+        deezer.getArtistAlbums(ctx, disc.name, 3, {
+          recordType: 'album',
+          artistId: effectiveDzId,
+        });
+      for (let aIdx = 0; aIdx < Math.min(dzAlbums.length, 3); aIdx += 1) {
         const dzAlb = dzAlbums[aIdx];
-        const albSig = buildAlbumSignature(dzAlb.artistName || sim.artistName, dzAlb.title);
+        const albSig = buildAlbumSignature(dzAlb.artistName || disc.name, dzAlb.title);
         if (!albSig || albumCandidateMap[albSig]) {
           continue;
         }
-        const albKey = keys.registerAlbum(dzAlb.title, simKey, null);
+        const albKey = keys.registerAlbum(dzAlb.title, dKey, null);
         const knownPlays = albumPlayStats[albKey] ? albumPlayStats[albKey].playCount : 0;
-        const isNovelAlb = knownPlays === 0 && !knownArtistKeys.has(simKey);
+        const isNovelAlb = knownPlays === 0 && !knownArtistKeys.has(dKey);
+        const albYear = extractValidReleaseYear(dzAlb.year || dzAlb.releaseDate);
+        const albGenres = extractDeezerAlbumGenres(dzAlb);
+        const albVec = buildAlbumVector(albKey, dKey, null, albGenres, albYear, dzAlb.title);
         albumCandidateMap[albSig] = {
           id: 'album:dz:' + dzAlb.deezerId,
           deezer_id: dzAlb.deezerId,
           albumKey: albKey,
-          artistKey: simKey,
+          artistKey: dKey,
           name: dzAlb.title,
-          artists: dzAlb.artistName || sim.artistName,
+          artists: dzAlb.artistName || disc.name,
           artist_id: dzAlb.artistId || '',
           cover_url: dzAlb.coverUrl || '',
-          release_date: dzAlb.releaseDate || '',
+          release_date: dzAlb.releaseDate || (albYear ? String(albYear) : ''),
           total_tracks: dzAlb.trackCount || 0,
           album_type: dzAlb.recordType || 'album',
-          vector: simVec,
-          cfScore: clamp(simScore * (1 - aIdx * 0.1), 0.3, 1),
+          vector: albVec,
+          cfScore: clamp(disc.score * (1 - aIdx * 0.1), 0.3, 1),
           playCount: knownPlays,
           isNovel: isNovelAlb,
-          novelty: knownPlays === 0 ? (knownArtistKeys.has(simKey) ? 0.78 : 1.0) : Math.exp(-0.35 * knownPlays),
+          novelty: knownPlays === 0 ? (knownArtistKeys.has(dKey) ? 0.78 : 1.0) : Math.exp(-0.35 * knownPlays),
         };
       }
-    }
-  }
-
-  // 10d. Expand top 5 user artists via Deezer for crisp Deezer tracks & unplayed deep-cut albums
-  for (let i = 0; i < Math.min(rankedUserArtists.length, 5); i += 1) {
-    const a = rankedUserArtists[i];
-    const aVec = getArtistVectorOrFallback(a.key);
-    const dzTracks = deezer.getArtistTopTracks(ctx, a.name, 4, { resolveIsrcs: false });
-    for (let t = 0; t < dzTracks.length; t += 1) {
-      const dzTrk = dzTracks[t];
-      const sig = buildTrackSignature(dzTrk.artistName || a.name, dzTrk.title);
-      const isDisc = !knownTrackSigs.has(sig);
-      const albKey = dzTrk.albumTitle ? keys.registerAlbum(dzTrk.albumTitle, a.key, null) : null;
-      addTrackCandidate({
-        id: 'track:dz:' + dzTrk.deezerId,
-        deezer_id: dzTrk.deezerId,
-        trackKey: 'track:dz:' + dzTrk.deezerId,
-        artistKey: a.key,
-        albumKey: albKey,
-        name: dzTrk.title,
-        artists: dzTrk.artists || dzTrk.artistName || a.name,
-        album_name: dzTrk.albumTitle || '',
-        album_id: dzTrk.albumId ? 'album:dz:' + dzTrk.albumId : '',
-        artist_id: dzTrk.artistId || '',
-        duration_ms: dzTrk.durationMs || 0,
-        cover_url: dzTrk.coverUrl || '',
-        isrc: dzTrk.isrc || '',
-        release_date: dzTrk.releaseDate || '',
-        preview_url: dzTrk.previewUrl || '',
-        explicit: Boolean(dzTrk.explicit),
-        vector: aVec,
-        cfScore: isDisc ? 0.45 : 0.25,
-        playCount: isDisc ? 0 : 2,
-        isDiscovery: isDisc,
-        isNovel: isDisc,
-      });
-    }
-
-    const dzAlbums = deezer.getArtistAlbums(ctx, a.name, 3, { recordType: 'album' });
-    for (let aIdx = 0; aIdx < dzAlbums.length; aIdx += 1) {
-      const dzAlb = dzAlbums[aIdx];
-      const albSig = buildAlbumSignature(dzAlb.artistName || a.name, dzAlb.title);
-      if (!albSig || albumCandidateMap[albSig]) {
-        continue;
-      }
-      const albKey = keys.registerAlbum(dzAlb.title, a.key, null);
-      const knownPlays = albumPlayStats[albKey] ? albumPlayStats[albKey].playCount : 0;
-      albumCandidateMap[albSig] = {
-        id: 'album:dz:' + dzAlb.deezerId,
-        deezer_id: dzAlb.deezerId,
-        albumKey: albKey,
-        artistKey: a.key,
-        name: dzAlb.title,
-        artists: dzAlb.artistName || a.name,
-        artist_id: dzAlb.artistId || '',
-        cover_url: dzAlb.coverUrl || '',
-        release_date: dzAlb.releaseDate || '',
-        total_tracks: dzAlb.trackCount || 0,
-        album_type: dzAlb.recordType || 'album',
-        vector: aVec,
-        cfScore: knownPlays === 0 ? 0.55 : 0.3,
-        playCount: knownPlays,
-        isNovel: knownPlays === 0,
-        novelty: knownPlays === 0 ? 0.72 : Math.exp(-0.35 * knownPlays),
-      };
     }
   }
 
@@ -1920,7 +3202,9 @@ function trainModel(ctx, settings, options) {
     if (!albSig) {
       continue;
     }
-    const aVec = getArtistVectorOrFallback(alb.artistKey);
+    const rgMeta = (alb.releaseGroupMbid && rgMetaByMbid[alb.releaseGroupMbid.toLowerCase()]) || albumMetaByKey[alb.key] || null;
+    const albYear = rgMeta ? extractValidReleaseYear(rgMeta.releaseYear || rgMeta.firstReleaseDate) : null;
+    const albVec = albumEntityVectors[alb.key] || buildAlbumVector(alb.key, alb.artistKey, alb.releaseGroupMbid, null, albYear, alb.title);
     const existing = albumCandidateMap[albSig];
     const decayBoost = clamp(Math.log1p(alb.recentWeight || alb.decayedWeight) / 3, 0, 1);
     if (existing) {
@@ -1928,6 +3212,9 @@ function trainModel(ctx, settings, options) {
       existing.releaseGroupMbid = alb.releaseGroupMbid || existing.releaseGroupMbid;
       existing.playCount = Math.max(existing.playCount || 0, alb.playCount || 0);
       existing.cfScore = Math.max(existing.cfScore || 0, 0.25 + 0.35 * decayBoost);
+      if (!vectors.hasGenreFeatures(existing.vector) && vectors.hasGenreFeatures(albVec)) {
+        existing.vector = albVec;
+      }
       if (!existing.cover_url && alb.caaCoverUrl) {
         existing.cover_url = alb.caaCoverUrl;
       }
@@ -1940,10 +3227,10 @@ function trainModel(ctx, settings, options) {
         name: alb.title,
         artists: alb.artistName,
         cover_url: alb.caaCoverUrl || '',
-        release_date: albumMetaByKey[alb.key] && albumMetaByKey[alb.key].firstReleaseDate ? albumMetaByKey[alb.key].firstReleaseDate : '',
+        release_date: (rgMeta && rgMeta.firstReleaseDate) || (albYear ? String(albYear) : ''),
         total_tracks: 0,
         album_type: 'album',
-        vector: aVec,
+        vector: albVec,
         cfScore: 0.25 + 0.4 * decayBoost,
         playCount: alb.playCount || 1,
         isNovel: false,
@@ -1959,65 +3246,157 @@ function trainModel(ctx, settings, options) {
     return albumCandidateMap[sig];
   });
 
-  // 11. Generate Cluster Mixes (Scoring -> MMR -> Sequencing -> Deezer enrichment)
+  // 11. Generate Pure Coherent Cluster Mixes (Gated Scoring -> Coherence MMR -> Sequencing -> Honest Track-Verified Naming)
   const dzTrackLookupBudget = { used: 0 };
-  const MAX_TRAIN_TRACK_LOOKUPS = 18;
-  const clusterMixes = [];
+  const MAX_TRAIN_TRACK_LOOKUPS = 6;
+  const rawClusterMixEntries = [];
+
+  // Identify primary genres that have an older-decade cluster (to decide whether "2020s" contrast is warranted)
+  const olderPrimaryGenres = new Set();
+  for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
+    const cl = clusters[cIdx];
+    const dec = cl.decade;
+    if (dec && dec !== '2020s' && Array.isArray(cl.topTags) && cl.topTags.length > 0) {
+      olderPrimaryGenres.add(cl.topTags[0]);
+    }
+  }
 
   for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
     const cluster = clusters[cIdx];
-    const seedKeys = cluster.itemIds.slice(0, 10);
+    if (!vectors.hasGenreFeatures(cluster.centroid)) {
+      continue;
+    }
+    const seedKeys = (cluster.inlierIds || cluster.itemIds || []).slice(0, 10);
 
     const scored = scorer.scoreCandidatesForCluster(allTrackCandidates, cluster.centroid, {
       explorationWeight: settings.exploration_weight,
-      circadianProfile: circadianProfile,
-      timeSlot: currentSlot,
+      minContentSimilarity: MIN_CLUSTER_GENRE_SIMILARITY,
+      useCircadian: false,
       ppmiMatrix: artistPpmi,
       seedKeys: seedKeys,
       fatigueScores: fatigueScores,
     });
 
-    const reranked = mmr.mmrRerank(scored, {
+    if (scored.length === 0) {
+      continue;
+    }
+
+    let reranked = mmr.mmrRerank(scored, {
       explorationWeight: settings.exploration_weight,
       limit: TRACKS_PER_MIX,
       maxPerArtist: 2,
       dedupeId: true,
+      anchorVector: cluster.centroid,
+      minAnchorSimilarity: MIN_CLUSTER_GENRE_SIMILARITY,
     });
 
-    const sequenced = sequencer.sequenceTracks(reranked);
+    // ZERO off-genre backfill: relax maxPerArtist 2 -> 3 strictly within verified cluster candidates
+    if (reranked.length < TRACKS_PER_MIX && scored.length > reranked.length) {
+      reranked = mmr.mmrRerank(scored, {
+        explorationWeight: settings.exploration_weight,
+        limit: TRACKS_PER_MIX,
+        maxPerArtist: 3,
+        dedupeId: true,
+        anchorVector: cluster.centroid,
+        minAnchorSimilarity: MIN_CLUSTER_GENRE_SIMILARITY,
+      });
+    }
+
+    if (reranked.length === 0) {
+      continue;
+    }
+
+    const sequenced = sequencer.sequenceTracks(reranked, { centroid: cluster.centroid });
+    rawClusterMixEntries.push({
+      cluster: cluster,
+      sequenced: sequenced,
+    });
+  }
+
+  // Drop tiny mixes (< 4 coherent tracks) when other coherent mixes exist
+  const strongClusterMixEntries = rawClusterMixEntries.filter(function (entry) {
+    return entry.sequenced.length >= MIN_COHERENT_TRACKS_PER_MIX;
+  });
+  const selectedClusterEntries =
+    strongClusterMixEntries.length > 0 ? strongClusterMixEntries : rawClusterMixEntries;
+
+  const usedMixTitles = new Set();
+  const clusterMixes = [];
+  const survivingClusters = [];
+
+  for (let i = 0; i < selectedClusterEntries.length; i += 1) {
+    const entry = selectedClusterEntries[i];
+    const cluster = entry.cluster;
+    const sequenced = entry.sequenced;
+
     let discoveryCount = 0;
-    for (let i = 0; i < sequenced.length; i += 1) {
-      if (sequenced[i].isDiscovery) {
+    for (let t = 0; t < sequenced.length; t += 1) {
+      if (sequenced[t].isDiscovery) {
         discoveryCount += 1;
       }
     }
     const discoveryPct =
       sequenced.length > 0 ? Math.round((discoveryCount / sequenced.length) * 100) : 0;
 
+    // Verify/compute final mix title directly from the actual selected tracks & their release years
+    const allowCurrentDecade = Boolean(
+      Array.isArray(cluster.topTags) &&
+        cluster.topTags.length > 0 &&
+        olderPrimaryGenres.has(cluster.topTags[0])
+    );
+    const verifiedTitle = kmeans.nameMixFromTracks(
+      sequenced,
+      cluster.title,
+      usedMixTitles,
+      {
+        entityTags: entityTagsForNaming,
+        allowCurrentDecade: allowCurrentDecade,
+        topTagCount: 4,
+      }
+    );
+    const finalTopTags =
+      Array.isArray(verifiedTitle.topTags) && verifiedTitle.topTags.length > 0
+        ? verifiedTitle.topTags
+        : cluster.topTags;
+
     const mornyeTracks = enrichTrackListWithDeezer(
       ctx,
-      sequenced.map(function (t, i) {
-        return toMornyeTrack(t, i + 1);
+      sequenced.map(function (t, idx) {
+        return toMornyeTrack(t, idx + 1);
       }),
       dzTrackLookupBudget,
-      MAX_TRAIN_TRACK_LOOKUPS
+      MAX_TRAIN_TRACK_LOOKUPS,
+      { fetchIsrc: false }
     );
 
+    const mixIdx = clusterMixes.length;
     const mix = toMornyePlaylist(
       {
-        id: 'mix:cluster:' + cIdx,
-        name: cluster.title,
-        description: formatTagsForDescription(cluster.topTags, discoveryPct),
+        id: 'mix:cluster:' + mixIdx,
+        name: verifiedTitle.title,
+        description: formatTagsForDescription(finalTopTags, discoveryPct),
       },
       mornyeTracks
     );
-    mix.clusterIndex = cIdx;
+    mix.clusterIndex = mixIdx;
     mix.discoveryPct = discoveryPct;
-    mix.topTags = cluster.topTags;
+    mix.topTags = finalTopTags;
     clusterMixes.push(mix);
+
+    survivingClusters.push({
+      index: mixIdx,
+      name: verifiedTitle.name,
+      title: verifiedTitle.title,
+      topTags: finalTopTags,
+      decade: verifiedTitle.decade || null,
+      centroid: cluster.centroid,
+      size: cluster.size,
+      totalWeight: cluster.totalWeight,
+      coherence: cluster.coherence,
+    });
   }
 
-  // 12. Generate Circadian Mixes for all 4 slots (instant slot switching in getHomeFeed)
+  // 12. Generate Circadian Mixes for all 4 slots (useCircadian: true, instant slot switching in getHomeFeed)
   const circadianMixes = Object.create(null);
   const topSeedKeys = rankedUserArtists.slice(0, 10).map(function (a) {
     return a.key;
@@ -2027,34 +3406,65 @@ function trainModel(ctx, settings, options) {
     const slot = sessions.TIME_SLOTS[sIdx];
     const slotMeta = CIRCADIAN_SLOT_META[slot];
     const slotVec = circadianProfile[slot] || globalUserCentroid;
+    const hasSlotGenre = vectors.hasGenreFeatures(slotVec);
 
-    const scored = scorer.scoreCandidatesForCluster(
+    let scored = scorer.scoreCandidatesForCluster(
       allTrackCandidates,
       slotVec,
       {
         explorationWeight: settings.exploration_weight,
+        minContentSimilarity: hasSlotGenre ? 0.2 : 0,
+        useCircadian: true,
         circadianVector: slotVec,
         ppmiMatrix: artistPpmi,
         seedKeys: topSeedKeys,
         fatigueScores: fatigueScores,
       },
       {
-        alpha: 0.32,
-        beta: 0.22,
-        gamma: 0.28,
-        delta: 0.18,
-        eta: 0.35,
+        alpha: 0.44,
+        beta: 0.2,
+        gamma: 0.24,
+        delta: 0.12,
+        eta: 0.28,
       }
     );
+
+    // Graceful fallback only if a diluted multi-genre circadian slot yielded < 4 tracks
+    if (scored.length < MIN_COHERENT_TRACKS_PER_MIX && hasSlotGenre) {
+      scored = scorer.scoreCandidatesForCluster(
+        allTrackCandidates,
+        slotVec,
+        {
+          explorationWeight: settings.exploration_weight,
+          minContentSimilarity: 0,
+          useCircadian: true,
+          circadianVector: slotVec,
+          ppmiMatrix: artistPpmi,
+          seedKeys: topSeedKeys,
+          fatigueScores: fatigueScores,
+        },
+        {
+          alpha: 0.44,
+          beta: 0.2,
+          gamma: 0.24,
+          delta: 0.12,
+          eta: 0.28,
+        }
+      );
+    }
 
     const reranked = mmr.mmrRerank(scored, {
       explorationWeight: settings.exploration_weight,
       limit: TRACKS_PER_MIX,
       maxPerArtist: 2,
       dedupeId: true,
+      anchorVector: hasSlotGenre && scored.length >= MIN_COHERENT_TRACKS_PER_MIX ? slotVec : null,
+      minAnchorSimilarity: 0.2,
     });
 
-    const sequenced = sequencer.sequenceTracks(reranked);
+    const sequenced = sequencer.sequenceTracks(reranked, {
+      centroid: hasSlotGenre ? slotVec : null,
+    });
     let discCount = 0;
     for (let i = 0; i < sequenced.length; i += 1) {
       if (sequenced[i].isDiscovery) {
@@ -2063,13 +3473,18 @@ function trainModel(ctx, settings, options) {
     }
     const discPct = sequenced.length > 0 ? Math.round((discCount / sequenced.length) * 100) : 0;
 
-    // Enrich current slot aggressively; other slots reuse already-resolved Deezer candidates
     const baseTracks = sequenced.map(function (t, i) {
       return toMornyeTrack(t, i + 1);
     });
     const finalTracks =
       slot === currentSlot
-        ? enrichTrackListWithDeezer(ctx, baseTracks, dzTrackLookupBudget, MAX_TRAIN_TRACK_LOOKUPS + 6)
+        ? enrichTrackListWithDeezer(
+            ctx,
+            baseTracks,
+            dzTrackLookupBudget,
+            MAX_TRAIN_TRACK_LOOKUPS + 2,
+            { fetchIsrc: false }
+          )
         : baseTracks;
 
     const mix = toMornyePlaylist(
@@ -2086,7 +3501,7 @@ function trainModel(ctx, settings, options) {
   }
 
   // 13. Score & Rerank Weekly Albums + Deep Discovery Albums
-  const centroids = clusters.map(function (c) {
+  const centroids = survivingClusters.map(function (c) {
     return c.centroid;
   });
   const recentAlbumKeys = rankedUserAlbums.slice(0, 10).map(function (a) {
@@ -2095,8 +3510,7 @@ function trainModel(ctx, settings, options) {
 
   const scoredWeekAlbums = scorer.scoreAlbumsForWeek(allAlbumCandidates, {
     centroids: centroids,
-    circadianProfile: circadianProfile,
-    timeSlot: currentSlot,
+    useCircadian: false,
     ppmiMatrix: albumPpmi,
     seedKeys: recentAlbumKeys,
     fatigueScores: fatigueScores,
@@ -2113,8 +3527,7 @@ function trainModel(ctx, settings, options) {
 
   let scoredDiscoveryAlbums = scorer.scoreAlbumsDeepDiscovery(allAlbumCandidates, {
     centroids: centroids,
-    circadianProfile: circadianProfile,
-    timeSlot: currentSlot,
+    useCircadian: false,
     ppmiMatrix: artistPpmi,
     seedKeys: topSeedKeys,
     fatigueScores: fatigueScores,
@@ -2125,8 +3538,7 @@ function trainModel(ctx, settings, options) {
   if (scoredDiscoveryAlbums.length === 0 && allAlbumCandidates.length > 0) {
     scoredDiscoveryAlbums = scorer.scoreAlbumsDeepDiscovery(allAlbumCandidates, {
       centroids: centroids,
-      circadianProfile: circadianProfile,
-      timeSlot: currentSlot,
+      useCircadian: false,
       ppmiMatrix: artistPpmi,
       seedKeys: topSeedKeys,
       fatigueScores: fatigueScores,
@@ -2154,9 +3566,9 @@ function trainModel(ctx, settings, options) {
     dedupeAlbum: true,
   });
 
-  // Resolve Deezer album covers/IDs for shelf items (capped budget)
+  // Resolve Deezer album covers/IDs for shelf items (capped budget; getAlbum lazily resolves on open)
   const dzAlbumBudget = { used: 0 };
-  const MAX_ALBUM_LOOKUPS = 14;
+  const MAX_ALBUM_LOOKUPS = 6;
 
   function finalizeAlbumSummary(cand, shelfTag) {
     let dzId = cand.deezer_id || '';
@@ -2225,39 +3637,48 @@ function trainModel(ctx, settings, options) {
     return finalizeAlbumSummary(a, 'discovery');
   });
 
-  // 14. Build compact, serializable model state for storage persistence
+  // 14. Build compact, serializable v2 model state for storage persistence
   const compactVectors = Object.create(null);
   const compactArtistNameToKey = Object.create(null);
   const compactArtistMbidByKey = Object.create(null);
+  const compactArtistDeezerIdByKey = Object.create(null);
 
   const vectorSaveList = rankedUserArtists
     .slice(0, 120)
     .map(function (a) {
       return a.key;
     })
-    .concat(
-      similarArtists.slice(0, 30).map(function (s) {
-        return keys.registerArtist(s.artistName, s.artistMbid);
-      })
-    );
+    .concat(verifiedDiscoveryKeys.slice(0, 30));
 
   const savedVecKeys = new Set();
   for (let i = 0; i < vectorSaveList.length; i += 1) {
     const k = vectorSaveList[i];
-    if (!k || savedVecKeys.has(k) || !entityVectors[k]) {
+    if (!k || savedVecKeys.has(k) || !vectors.hasGenreFeatures(entityVectors[k])) {
       continue;
     }
     savedVecKeys.add(k);
-    compactVectors[k] = pruneVector(entityVectors[k], 24);
+    compactVectors[k] = pruneVector(entityVectors[k], 32);
     const name = keys.artistKeyToName[k];
     if (name) {
-      const normName = deezer.normalizeArtist(name);
+      const normName = deezer.normalizeArtist(deezer.extractPrimaryArtist(name) || name);
       if (normName) {
         compactArtistNameToKey[normName] = k;
       }
     }
     if (keys.artistKeyToMbid[k]) {
       compactArtistMbidByKey[k] = keys.artistKeyToMbid[k];
+    }
+    if (artistMetaByKey[k] && artistMetaByKey[k].deezerArtistId) {
+      compactArtistDeezerIdByKey[k] = artistMetaByKey[k].deezerArtistId;
+    }
+  }
+
+  const compactIdf = Object.create(null);
+  const idfTerms = Object.keys(globalIdf);
+  for (let i = 0; i < idfTerms.length && i < 250; i += 1) {
+    const term = idfTerms[i];
+    if (Number.isFinite(globalIdf[term]) && globalIdf[term] > 0) {
+      compactIdf[term] = Math.round(globalIdf[term] * 10000) / 10000;
     }
   }
 
@@ -2303,36 +3724,40 @@ function trainModel(ctx, settings, options) {
       listenCount: listens.length,
       sessionCount: userSessions.length,
       artistCount: rankedUserArtists.length,
-      clusterCount: clusters.length,
+      clusterCount: survivingClusters.length,
       mixCount: clusterMixes.length + 1,
       weekAlbumCount: weekAlbums.length,
       discoveryAlbumCount: discoveryAlbums.length,
     },
-    clusters: clusters.map(function (c) {
+    clusters: survivingClusters.map(function (c) {
       return {
         index: c.index,
         name: c.name,
         title: c.title,
         topTags: c.topTags,
         decade: c.decade,
-        centroid: pruneVector(c.centroid, 30),
+        centroid: pruneVector(c.centroid, 40),
         size: c.size,
         totalWeight: Math.round(c.totalWeight * 100) / 100,
       };
     }),
     circadianProfile: {
-      morning: pruneVector(circadianProfile.morning, 30),
-      afternoon: pruneVector(circadianProfile.afternoon, 30),
-      evening: pruneVector(circadianProfile.evening, 30),
-      late_night: pruneVector(circadianProfile.late_night, 30),
+      morning: pruneVector(circadianProfile.morning, 40),
+      afternoon: pruneVector(circadianProfile.afternoon, 40),
+      evening: pruneVector(circadianProfile.evening, 40),
+      late_night: pruneVector(circadianProfile.late_night, 40),
     },
+    idf: compactIdf,
+    idfDocCount: idfDocCount,
     entityVectors: compactVectors,
     artistNameToKey: compactArtistNameToKey,
     artistKeyToName: keys.artistKeyToName,
     artistKeyToMbid: compactArtistMbidByKey,
+    artistDeezerIdByKey: compactArtistDeezerIdByKey,
     artistPpmi: compactPpmi,
     fatigueScores: {
       tracks: pruneFatigueMap(fatigueScores.tracks),
+      trackSigs: pruneFatigueMap(fatigueScores.trackSigs),
       albums: pruneFatigueMap(fatigueScores.albums),
       artists: pruneFatigueMap(fatigueScores.artists),
     },
@@ -2341,6 +3766,11 @@ function trainModel(ctx, settings, options) {
     weekAlbums: weekAlbums,
     discoveryAlbums: discoveryAlbums,
   };
+
+  // Flush batched cache index once at end of training
+  if (typeof ctx.flushCacheIndex === 'function') {
+    ctx.flushCacheIndex();
+  }
 
   ctx.log.info(
     '[ml] Training complete: listens=' +
@@ -2787,6 +4217,9 @@ function createExtension(hostOverrides) {
           }
         }
         persistModel(model);
+        if (typeof ctx.flushCacheIndex === 'function') {
+          ctx.flushCacheIndex();
+        }
       }
 
       return toMornyePlaylist(
@@ -2830,11 +4263,13 @@ function createExtension(hostOverrides) {
         }
       }
 
+      let resolvedAlbum = null;
+
       if (dzAlbumId) {
         const result = deezer.getAlbumTracks(ctx, dzAlbumId, { resolveIsrcs: false });
         if (result && Array.isArray(result.tracks) && result.tracks.length > 0) {
           const albInfo = result.album || dzAlbumMeta || cachedAlbum || {};
-          return toMornyeAlbum(
+          resolvedAlbum = toMornyeAlbum(
             {
               id: cleanId.indexOf('album:') === 0 ? cleanId : 'album:dz:' + dzAlbumId,
               deezer_id: dzAlbumId,
@@ -2856,7 +4291,7 @@ function createExtension(hostOverrides) {
       }
 
       // Fallback: if Deezer album lookup returned empty tracks, try searching tracks by album + artist
-      if (cachedAlbum && cachedAlbum.name && cachedAlbum.artists) {
+      if (!resolvedAlbum && cachedAlbum && cachedAlbum.name && cachedAlbum.artists) {
         const fallbackTrack = deezer.searchTrack(
           ctx,
           { title: cachedAlbum.name, artist: cachedAlbum.artists, album: cachedAlbum.name },
@@ -2865,7 +4300,7 @@ function createExtension(hostOverrides) {
         if (fallbackTrack && fallbackTrack.albumId) {
           const retry = deezer.getAlbumTracks(ctx, fallbackTrack.albumId, { resolveIsrcs: false });
           if (retry && Array.isArray(retry.tracks) && retry.tracks.length > 0) {
-            return toMornyeAlbum(
+            resolvedAlbum = toMornyeAlbum(
               Object.assign({}, cachedAlbum, {
                 id: cachedAlbum.id,
                 deezer_id: fallbackTrack.albumId,
@@ -2876,12 +4311,15 @@ function createExtension(hostOverrides) {
             );
           }
         }
-        if (fallbackTrack) {
-          return toMornyeAlbum(cachedAlbum, [fallbackTrack]);
+        if (!resolvedAlbum && fallbackTrack) {
+          resolvedAlbum = toMornyeAlbum(cachedAlbum, [fallbackTrack]);
         }
       }
 
-      return null;
+      if (typeof ctx.flushCacheIndex === 'function') {
+        ctx.flushCacheIndex();
+      }
+      return resolvedAlbum;
     },
 
     getTrack: function getTrack(id) {
@@ -2898,10 +4336,12 @@ function createExtension(hostOverrides) {
         dzId = cleanId;
       }
 
+      let resolvedTrack = null;
+
       if (dzId) {
         const found = deezer.getTrackById(ctx, dzId);
         if (found) {
-          return toMornyeTrack(
+          resolvedTrack = toMornyeTrack(
             Object.assign({}, found, {
               id: cleanId.indexOf('track:') === 0 ? cleanId : 'track:dz:' + found.deezerId,
               deezer_id: found.deezerId,
@@ -2912,33 +4352,40 @@ function createExtension(hostOverrides) {
       }
 
       // Lookup in cached model mixes
-      const model = loadCachedModel(true);
-      const cachedTrack = findTrackInModel(model, cleanId);
-      if (cachedTrack) {
-        if (!cachedTrack.deezer_id) {
-          const resolved = deezer.searchTrack(
-            ctx,
-            {
-              title: cachedTrack.name,
-              artist: cachedTrack.artists,
-              album: cachedTrack.album_name || '',
-            },
-            { fetchIsrc: true }
-          );
-          if (resolved && resolved.deezerId) {
-            return toMornyeTrack(
-              Object.assign({}, cachedTrack, resolved, {
-                id: cachedTrack.id,
-                deezer_id: resolved.deezerId,
-              }),
-              cachedTrack.track_number || 1
+      if (!resolvedTrack) {
+        const model = loadCachedModel(true);
+        const cachedTrack = findTrackInModel(model, cleanId);
+        if (cachedTrack) {
+          if (!cachedTrack.deezer_id) {
+            const resolved = deezer.searchTrack(
+              ctx,
+              {
+                title: cachedTrack.name,
+                artist: cachedTrack.artists,
+                album: cachedTrack.album_name || '',
+              },
+              { fetchIsrc: true }
             );
+            if (resolved && resolved.deezerId) {
+              resolvedTrack = toMornyeTrack(
+                Object.assign({}, cachedTrack, resolved, {
+                  id: cachedTrack.id,
+                  deezer_id: resolved.deezerId,
+                }),
+                cachedTrack.track_number || 1
+              );
+            }
+          }
+          if (!resolvedTrack) {
+            resolvedTrack = toMornyeTrack(cachedTrack, cachedTrack.track_number || 1);
           }
         }
-        return toMornyeTrack(cachedTrack, cachedTrack.track_number || 1);
       }
 
-      return null;
+      if (typeof ctx.flushCacheIndex === 'function') {
+        ctx.flushCacheIndex();
+      }
+      return resolvedTrack;
     },
 
     getRelatedTracks: function getRelatedTracks(seeds, options) {
@@ -2964,9 +4411,12 @@ function createExtension(hostOverrides) {
 
       const model = loadCachedModel(true);
       const entityVectors = (model && model.entityVectors) || {};
+      const modelIdf = (model && model.idf) || null;
+      const modelIdfDocCount = (model && model.idfDocCount) || 1;
       const artistNameToKey = (model && model.artistNameToKey) || {};
       const artistKeyToName = (model && model.artistKeyToName) || {};
       const artistKeyToMbid = (model && model.artistKeyToMbid) || {};
+      const artistDeezerIdByKey = (model && model.artistDeezerIdByKey) || {};
       const artistPpmi = (model && model.artistPpmi) || {};
       const fatigueScores = (model && model.fatigueScores) || null;
       const clusters = (model && Array.isArray(model.clusters) ? model.clusters : []);
@@ -2999,7 +4449,7 @@ function createExtension(hostOverrides) {
         }
         const sName = cleanString(String(s.name || s.title || ''));
         const sArtistFull = coerceArtistsString(s.artists || s.artistName || s.artist);
-        const primaryArtist = sArtistFull.split(',')[0].trim();
+        const primaryArtist = deezer.extractPrimaryArtist(sArtistFull) || sArtistFull.split(',')[0].trim();
         if (sName && primaryArtist) {
           excludedSigs.add(buildTrackSignature(primaryArtist, sName));
         }
@@ -3016,7 +4466,7 @@ function createExtension(hostOverrides) {
           if (knownMbid && seedArtistMbids.indexOf(knownMbid) === -1) {
             seedArtistMbids.push(knownMbid);
           }
-          const knownVec = aKey && entityVectors[aKey] && Object.keys(entityVectors[aKey]).length > 0 ? entityVectors[aKey] : null;
+          const knownVec = aKey && vectors.hasGenreFeatures(entityVectors[aKey]) ? entityVectors[aKey] : null;
           if (knownVec) {
             seedVecs.push(knownVec);
             seedWeights.push(weight);
@@ -3024,27 +4474,99 @@ function createExtension(hostOverrides) {
         }
       }
 
-      // Resolve unseen seed artists (not in user's cached model) via budgeted MusicBrainz lookup
+      const relMbBudget = musicbrainz.createRequestBudget({
+        maxRequests: 4,
+        minIntervalMs: 1050,
+        maxElapsedMs: 6000,
+      });
+
+      let cachedDzGenreMap = null;
+      function getLazyDzGenreMap() {
+        if (cachedDzGenreMap === null) {
+          cachedDzGenreMap = deezer.getGenreMap(ctx);
+        }
+        return cachedDzGenreMap;
+      }
+
+      function vectorizeExternalArtistMeta(meta, nameForScript) {
+        if (!meta || typeof meta !== 'object') {
+          return {};
+        }
+        const relYear =
+          extractValidReleaseYear(meta.releaseYear) ||
+          (typeof meta.type === 'string' && meta.type.toLowerCase() === 'group'
+            ? extractValidReleaseYear(meta.beginYear)
+            : null);
+        const doc = vectors.buildEntityFeatureDoc({
+          genres: Array.isArray(meta.genres) ? meta.genres : [],
+          tags: Array.isArray(meta.userTags) ? meta.userTags : (Array.isArray(meta.tags) ? meta.tags : []),
+          deezerGenres: Array.isArray(meta.deezerGenres) ? meta.deezerGenres : [],
+          releaseYear: relYear,
+          area: meta.area || meta.country || null,
+          textForScript: nameForScript || null,
+        });
+        return vectorizeDocWithIdf(doc, modelIdf, modelIdfDocCount);
+      }
+
+      function verifyArtistGenreViaDeezer(artistName, dzArtistId) {
+        const dzAlbs = deezer.getArtistAlbums(ctx, artistName, 3, {
+          recordType: 'album',
+          artistId: dzArtistId || undefined,
+        });
+        if (!Array.isArray(dzAlbs) || dzAlbs.length === 0) {
+          return {};
+        }
+        const genreMap = getLazyDzGenreMap();
+        const dzGenres = [];
+        const years = [];
+        for (let i = 0; i < dzAlbs.length; i += 1) {
+          const alb = dzAlbs[i];
+          const y = extractValidReleaseYear(alb.year || alb.releaseDate);
+          if (y !== null) {
+            years.push(y);
+          }
+          if (alb.genreId && genreMap[String(alb.genreId)]) {
+            const g = cleanString(genreMap[String(alb.genreId)]);
+            if (g && g.toLowerCase() !== 'all' && dzGenres.indexOf(g) === -1) {
+              dzGenres.push(g);
+            }
+          }
+          if (Array.isArray(alb.genres)) {
+            for (let j = 0; j < alb.genres.length; j += 1) {
+              const g = cleanString(alb.genres[j]);
+              if (g && g.toLowerCase() !== 'all' && dzGenres.indexOf(g) === -1) {
+                dzGenres.push(g);
+              }
+            }
+          }
+        }
+        if (dzGenres.length === 0) {
+          return {};
+        }
+        return vectorizeExternalArtistMeta(
+          { deezerGenres: dzGenres, releaseYear: computeMedianYear(years) },
+          artistName
+        );
+      }
+
+      // Resolve unseen seed artists (not in user's cached model) via MB + LB bulk + Deezer fallback
       const unseenSeedVectors = Object.create(null);
+      const verifiedCandidateVectors = Object.create(null);
       const unseenToResolve = [];
       for (let i = 0; i < seedArtistNames.length && unseenToResolve.length < 2; i += 1) {
         const name = seedArtistNames[i];
         const normArt = deezer.normalizeArtist(name);
         const aKey = artistNameToKey[normArt] || ('name:' + normArt);
         const hasMbid = Boolean(aKey && artistKeyToMbid[aKey]);
-        const hasVec = Boolean(aKey && entityVectors[aKey] && Object.keys(entityVectors[aKey]).length > 0);
+        const hasVec = Boolean(aKey && vectors.hasGenreFeatures(entityVectors[aKey]));
         if (!hasMbid || !hasVec) {
           unseenToResolve.push({ name: name, normArt: normArt, aKey: aKey, weight: 1 / (i + 1) });
         }
       }
       if (unseenToResolve.length > 0) {
-        const relMbBudget = musicbrainz.createRequestBudget({
-          maxRequests: 2,
-          minIntervalMs: 1050,
-          maxElapsedMs: 5000,
-        });
         for (let i = 0; i < unseenToResolve.length; i += 1) {
           const item = unseenToResolve[i];
+          let resolvedVec = {};
           const meta = musicbrainz.getArtistMetadata(
             ctx,
             { name: item.name },
@@ -3056,38 +4578,45 @@ function createExtension(hostOverrides) {
               if (seedArtistMbids.indexOf(resolvedMbid) === -1) {
                 seedArtistMbids.push(resolvedMbid);
               }
+              if (meta.fromSearch) {
+                const lbBulk = listenbrainz.fetchArtistMetadataBulk(ctx, [resolvedMbid]);
+                if (lbBulk && lbBulk[resolvedMbid]) {
+                  resolvedVec = vectorizeExternalArtistMeta(lbBulk[resolvedMbid], item.name);
+                }
+              }
             }
-            const rawFeat = vectors.buildEntityFeatures({
-              tags: Array.isArray(meta.tags) ? meta.tags : [],
-              year: meta.beginYear || null,
-            });
-            const normVec = vectors.l2Normalize(rawFeat);
-            if (Object.keys(normVec).length > 0) {
-              unseenSeedVectors[item.normArt] = normVec;
-              seedVecs.push(normVec);
-              seedWeights.push(item.weight);
+            if (!vectors.hasGenreFeatures(resolvedVec)) {
+              resolvedVec = vectorizeExternalArtistMeta(meta, item.name);
             }
+          }
+          if (!vectors.hasGenreFeatures(resolvedVec)) {
+            resolvedVec = verifyArtistGenreViaDeezer(item.name, null);
+          }
+          if (vectors.hasGenreFeatures(resolvedVec)) {
+            unseenSeedVectors[item.normArt] = resolvedVec;
+            seedVecs.push(resolvedVec);
+            seedWeights.push(item.weight);
           }
         }
       }
 
-      // Build combined query vector (seed artists + nearest cluster centroid if available)
-      const hasSeedVector = seedVecs.length > 0;
-      let queryVector = hasSeedVector ? vectors.centroid(seedVecs, seedWeights) : {};
-      if (Object.keys(queryVector).length > 0 && clusters.length > 0) {
+      // Build combined query vector (seed artists + nearest cluster centroid only if genre-aligned >= 0.35)
+      let queryVector = seedVecs.length > 0 ? vectors.centroid(seedVecs, seedWeights) : {};
+      if (vectors.hasGenreFeatures(queryVector) && clusters.length > 0) {
         let bestCluster = null;
         let bestSim = 0;
         for (let i = 0; i < clusters.length; i += 1) {
-          const sim = vectors.cosineSimilarity(queryVector, clusters[i].centroid || {});
+          const sim = vectors.genreSimilarity(queryVector, clusters[i].centroid || {});
           if (sim > bestSim) {
             bestSim = sim;
             bestCluster = clusters[i];
           }
         }
-        if (bestCluster && bestSim >= 0.25) {
+        if (bestCluster && bestSim >= 0.35) {
           queryVector = vectors.centroid([queryVector, bestCluster.centroid], [0.75, 0.25]);
         }
       }
+      const hasQueryGenre = vectors.hasGenreFeatures(queryVector);
 
       function isSeedTrack(trk) {
         const id = cleanString(String(trk.id || ''));
@@ -3107,7 +4636,6 @@ function createExtension(hostOverrides) {
         return false;
       }
 
-      // Collect candidate pool
       const candidateBySig = Object.create(null);
 
       function addRelatedCandidate(cand) {
@@ -3125,22 +4653,30 @@ function createExtension(hostOverrides) {
           if (!candidateBySig[sig].deezer_id && cand.deezer_id) {
             candidateBySig[sig] = Object.assign({}, candidateBySig[sig], cand);
           }
+          if (!vectors.hasGenreFeatures(candidateBySig[sig].vector) && vectors.hasGenreFeatures(cand.vector)) {
+            candidateBySig[sig].vector = cand.vector;
+          }
         }
       }
 
-      function resolveCandidateVector(artistName, fallbackVec) {
-        const normArt = deezer.normalizeArtist(artistName || '');
+      // Strictly resolve known/verified vector — NEVER fall back unknown candidates to queryVector!
+      function resolveCandidateVector(artistName) {
+        const primary = deezer.extractPrimaryArtist(artistName || '') || (artistName || '');
+        const normArt = deezer.normalizeArtist(primary);
         const aKey = artistNameToKey[normArt] || ('name:' + normArt);
-        if (aKey && entityVectors[aKey] && Object.keys(entityVectors[aKey]).length > 0) {
+        if (aKey && vectors.hasGenreFeatures(entityVectors[aKey])) {
           return { artistKey: aKey, vector: entityVectors[aKey] };
         }
-        if (normArt && unseenSeedVectors[normArt]) {
+        if (normArt && vectors.hasGenreFeatures(unseenSeedVectors[normArt])) {
           return { artistKey: aKey, vector: unseenSeedVectors[normArt] };
         }
-        return { artistKey: aKey, vector: fallbackVec || queryVector };
+        if (normArt && vectors.hasGenreFeatures(verifiedCandidateVectors[normArt])) {
+          return { artistKey: aKey, vector: verifiedCandidateVectors[normArt] };
+        }
+        return { artistKey: aKey, vector: {} };
       }
 
-      // Source 2: PPMI session-neighbor artists via Deezer
+      // Source 2: Content-gated PPMI session-neighbor artists via Deezer
       const neighborScores = Object.create(null);
       for (let i = 0; i < seedArtistKeys.length; i += 1) {
         const row = artistPpmi[seedArtistKeys[i]];
@@ -3157,28 +4693,42 @@ function createExtension(hostOverrides) {
         .sort(function (a, b) {
           return neighborScores[b] - neighborScores[a];
         })
-        .slice(0, 4);
+        .slice(0, 6);
 
-      for (let i = 0; i < topPpmiNeighbors.length; i += 1) {
+      let ppmiExpanded = 0;
+      for (let i = 0; i < topPpmiNeighbors.length && ppmiExpanded < 4; i += 1) {
         const nk = topPpmiNeighbors[i];
         const nName = artistKeyToName[nk];
         if (!nName) {
           continue;
         }
-        const dzTracks = deezer.getArtistTopTracks(ctx, nName, 5, { resolveIsrcs: false });
+        const nVec = vectors.hasGenreFeatures(entityVectors[nk]) ? entityVectors[nk] : {};
+        if (hasQueryGenre) {
+          if (!vectors.hasGenreFeatures(nVec) || vectors.genreSimilarity(nVec, queryVector) < MIN_CLUSTER_GENRE_SIMILARITY) {
+            continue;
+          }
+        }
+        ppmiExpanded += 1;
+        const dzTracks = deezer.getArtistTopTracks(ctx, nName, 5, {
+          resolveIsrcs: false,
+          artistId: artistDeezerIdByKey[nk] || undefined,
+        });
         for (let t = 0; t < dzTracks.length; t += 1) {
           const dt = dzTracks[t];
           addRelatedCandidate(
             Object.assign(toMornyeTrack(dt, t + 1), {
               artistKey: nk,
-              vector: entityVectors[nk] || queryVector,
+              vector: nVec,
               cfScore: clamp(0.55 + Math.min(0.4, neighborScores[nk] / 6), 0.3, 0.95),
             })
           );
         }
       }
 
-      // Source 3: ListenBrainz Labs similar artists (works for both seen & unseen MB-resolved seeds)
+      // Source 3: ListenBrainz Labs similar artists + Deezer related artists (verified by OWN genre!)
+      const discoveredSimArtists = [];
+      const seenSimNames = new Set();
+
       if (seedArtistMbids.length > 0) {
         const sims = listenbrainz.fetchSimilarArtists(ctx, seedArtistMbids, {
           maxSeedArtists: 3,
@@ -3186,25 +4736,117 @@ function createExtension(hostOverrides) {
         });
         for (let i = 0; i < Math.min(sims.length, 6); i += 1) {
           const sim = sims[i];
-          const dzTracks = deezer.getArtistTopTracks(ctx, sim.artistName, 4, { resolveIsrcs: false });
-          const resolved = resolveCandidateVector(sim.artistName, queryVector);
-          for (let t = 0; t < dzTracks.length; t += 1) {
-            addRelatedCandidate(
-              Object.assign(toMornyeTrack(dzTracks[t], t + 1), {
-                artistKey: resolved.artistKey,
-                vector: resolved.vector,
-                cfScore: clamp(sim.score || 0.7, 0.3, 1),
-              })
-            );
+          const normS = deezer.normalizeArtist(sim.artistName || '');
+          if (normS && !seenSimNames.has(normS)) {
+            seenSimNames.add(normS);
+            discoveredSimArtists.push({
+              artistName: sim.artistName,
+              artistMbid: sim.artistMbid ? String(sim.artistMbid).toLowerCase() : null,
+              deezerId: null,
+              score: clamp(sim.score || 0.7, 0.3, 1),
+            });
           }
+        }
+      }
+
+      if (discoveredSimArtists.length < 3 && seedArtistNames.length > 0) {
+        const dzRels = deezer.getArtistRelated(ctx, seedArtistNames[0], 5);
+        for (let i = 0; i < dzRels.length; i += 1) {
+          const rel = dzRels[i];
+          const normS = deezer.normalizeArtist(rel.name || '');
+          if (normS && !seenSimNames.has(normS)) {
+            seenSimNames.add(normS);
+            discoveredSimArtists.push({
+              artistName: rel.name,
+              artistMbid: null,
+              deezerId: rel.deezerId || rel.artistId || null,
+              score: clamp(rel.score || 0.68, 0.3, 1),
+            });
+          }
+        }
+      }
+
+      // Batch-verify discovered similar artists' OWN genres via LB bulk -> Deezer albums -> MB fallback
+      const simMbidsToBulk = [];
+      for (let i = 0; i < discoveredSimArtists.length; i += 1) {
+        const s = discoveredSimArtists[i];
+        const existingRes = resolveCandidateVector(s.artistName);
+        if (!vectors.hasGenreFeatures(existingRes.vector) && s.artistMbid && isUuid(s.artistMbid)) {
+          simMbidsToBulk.push(s.artistMbid);
+        }
+      }
+      if (simMbidsToBulk.length > 0) {
+        const simBulkMap = listenbrainz.fetchArtistMetadataBulk(ctx, simMbidsToBulk);
+        for (let i = 0; i < discoveredSimArtists.length; i += 1) {
+          const s = discoveredSimArtists[i];
+          if (s.artistMbid && simBulkMap[s.artistMbid]) {
+            const normS = deezer.normalizeArtist(s.artistName);
+            const vec = vectorizeExternalArtistMeta(simBulkMap[s.artistMbid], s.artistName);
+            if (vectors.hasGenreFeatures(vec)) {
+              verifiedCandidateVectors[normS] = vec;
+            }
+            if (!s.deezerId && simBulkMap[s.artistMbid].deezerArtistId) {
+              s.deezerId = simBulkMap[s.artistMbid].deezerArtistId;
+            }
+          }
+        }
+      }
+
+      for (let i = 0; i < discoveredSimArtists.length; i += 1) {
+        const sim = discoveredSimArtists[i];
+        const normS = deezer.normalizeArtist(sim.artistName);
+        let resolved = resolveCandidateVector(sim.artistName);
+
+        if (!vectors.hasGenreFeatures(resolved.vector) && hasQueryGenre) {
+          let verifiedVec = verifyArtistGenreViaDeezer(sim.artistName, sim.deezerId);
+          if (!vectors.hasGenreFeatures(verifiedVec) && sim.artistMbid && relMbBudget.used < relMbBudget.maxRequests) {
+            const mbMeta = musicbrainz.getArtistMetadata(
+              ctx,
+              { mbid: sim.artistMbid, name: sim.artistName },
+              { budget: relMbBudget }
+            );
+            if (mbMeta) {
+              verifiedVec = vectorizeExternalArtistMeta(mbMeta, sim.artistName);
+            }
+          }
+          if (vectors.hasGenreFeatures(verifiedVec)) {
+            verifiedCandidateVectors[normS] = verifiedVec;
+            resolved = { artistKey: resolved.artistKey, vector: verifiedVec };
+          }
+        }
+
+        if (hasQueryGenre) {
+          if (
+            !vectors.hasGenreFeatures(resolved.vector) ||
+            vectors.genreSimilarity(resolved.vector, queryVector) < MIN_CLUSTER_GENRE_SIMILARITY
+          ) {
+            continue;
+          }
+        }
+
+        const dzTracks = deezer.getArtistTopTracks(ctx, sim.artistName, 4, {
+          resolveIsrcs: false,
+          artistId: sim.deezerId || undefined,
+        });
+        for (let t = 0; t < dzTracks.length; t += 1) {
+          addRelatedCandidate(
+            Object.assign(toMornyeTrack(dzTracks[t], t + 1), {
+              artistKey: resolved.artistKey,
+              vector: resolved.vector,
+              cfScore: sim.score,
+            })
+          );
         }
       }
 
       // Source 4: Seed artists' own Deezer top tracks (excluding the seed tracks themselves)
       for (let i = 0; i < Math.min(seedArtistNames.length, 2); i += 1) {
         const sArtist = seedArtistNames[i];
-        const dzTracks = deezer.getArtistTopTracks(ctx, sArtist, 6, { resolveIsrcs: false });
-        const resolved = resolveCandidateVector(sArtist, queryVector);
+        const resolved = resolveCandidateVector(sArtist);
+        const dzTracks = deezer.getArtistTopTracks(ctx, sArtist, 6, {
+          resolveIsrcs: false,
+          artistId: artistDeezerIdByKey[resolved.artistKey] || undefined,
+        });
         for (let t = 0; t < dzTracks.length; t += 1) {
           addRelatedCandidate(
             Object.assign(toMornyeTrack(dzTracks[t], t + 1), {
@@ -3216,8 +4858,7 @@ function createExtension(hostOverrides) {
         }
       }
 
-      // Source 1: Cached model mixes — blend into main pool only when queryVector has real features;
-      // otherwise reserve strictly as lower-priority backfill when external sources yield < limit tracks.
+      // Source 1: Cached model mixes — STRICTLY gated by genreSimilarity >= 0.30 when queryVector has genre features!
       const cachedMixBackfill = [];
       if (model) {
         const allMixes = (model.clusterMixes || []).slice();
@@ -3236,17 +4877,30 @@ function createExtension(hostOverrides) {
             if (isSeedTrack(trk)) {
               continue;
             }
-            const primaryArt = coerceArtistsString(trk.artists).split(',')[0].trim();
-            const resolved = resolveCandidateVector(primaryArt, {});
-            const cand = Object.assign({}, trk, {
-              artistKey: resolved.artistKey,
-              vector: resolved.vector,
-              cfScore: 0.35,
-            });
-            if (hasSeedVector) {
-              addRelatedCandidate(cand);
+            const primaryArt = deezer.extractPrimaryArtist(coerceArtistsString(trk.artists)) || coerceArtistsString(trk.artists).split(',')[0].trim();
+            const resolved = resolveCandidateVector(primaryArt);
+            if (hasQueryGenre) {
+              if (
+                !vectors.hasGenreFeatures(resolved.vector) ||
+                vectors.genreSimilarity(resolved.vector, queryVector) < MIN_CLUSTER_GENRE_SIMILARITY
+              ) {
+                continue;
+              }
+              addRelatedCandidate(
+                Object.assign({}, trk, {
+                  artistKey: resolved.artistKey,
+                  vector: resolved.vector,
+                  cfScore: 0.35,
+                })
+              );
             } else {
-              cachedMixBackfill.push(cand);
+              cachedMixBackfill.push(
+                Object.assign({}, trk, {
+                  artistKey: resolved.artistKey,
+                  vector: resolved.vector,
+                  cfScore: 0.35,
+                })
+              );
             }
           }
         }
@@ -3256,31 +4910,48 @@ function createExtension(hostOverrides) {
         return candidateBySig[sig];
       });
       if (candidates.length === 0 && cachedMixBackfill.length === 0) {
+        if (typeof ctx.flushCacheIndex === 'function') {
+          ctx.flushCacheIndex();
+        }
         return [];
       }
 
-      const localTime = ctx.getLocalTime();
-      const useCircadian = hasSeedVector && model ? model.circadianProfile : null;
       const scored = scorer.scoreCandidatesForCluster(candidates, queryVector, {
         explorationWeight: state.settings.exploration_weight,
-        circadianProfile: useCircadian,
-        timeSlot: sessions.getTimeSlot(localTime.hour),
+        minContentSimilarity: hasQueryGenre ? MIN_CLUSTER_GENRE_SIMILARITY : 0,
+        useCircadian: false,
         ppmiMatrix: artistPpmi,
         seedKeys: seedArtistKeys,
         fatigueScores: fatigueScores,
       });
 
-      const reranked = mmr.mmrRerank(scored, {
+      let reranked = mmr.mmrRerank(scored, {
         explorationWeight: state.settings.exploration_weight,
         limit: limit,
         maxPerArtist: 2,
         dedupeId: true,
+        anchorVector: hasQueryGenre ? queryVector : null,
+        minAnchorSimilarity: hasQueryGenre ? MIN_CLUSTER_GENRE_SIMILARITY : 0,
       });
 
-      let finalSelection = sequencer.sequenceTracks(reranked);
+      // Relax per-artist cap strictly within genre-verified candidates before returning shorter list
+      if (reranked.length < limit && scored.length > reranked.length) {
+        reranked = mmr.mmrRerank(scored, {
+          explorationWeight: state.settings.exploration_weight,
+          limit: limit,
+          maxPerArtist: 3,
+          dedupeId: true,
+          anchorVector: hasQueryGenre ? queryVector : null,
+          minAnchorSimilarity: hasQueryGenre ? MIN_CLUSTER_GENRE_SIMILARITY : 0,
+        });
+      }
 
-      // Lower-priority backfill from cached mixes only if unseen seed had no vector and external sources < limit
-      if (!hasSeedVector && finalSelection.length < limit && cachedMixBackfill.length > 0) {
+      let finalSelection = sequencer.sequenceTracks(reranked, {
+        centroid: hasQueryGenre ? queryVector : null,
+      });
+
+      // Lower-priority backfill ONLY when query has zero genre features and external sources < limit
+      if (!hasQueryGenre && finalSelection.length < limit && cachedMixBackfill.length > 0) {
         const seenSigs = new Set(
           finalSelection.map(function (t) {
             return buildTrackSignature(t.artists, t.name);
@@ -3297,8 +4968,8 @@ function createExtension(hostOverrides) {
         }
         const scoredBackfill = scorer.scoreCandidatesForCluster(backfillCandidates, {}, {
           explorationWeight: state.settings.exploration_weight,
-          circadianProfile: model ? model.circadianProfile : null,
-          timeSlot: sessions.getTimeSlot(localTime.hour),
+          minContentSimilarity: 0,
+          useCircadian: false,
           fatigueScores: fatigueScores,
         });
         const extra = mmr.mmrRerank(scoredBackfill, {
@@ -3308,6 +4979,10 @@ function createExtension(hostOverrides) {
           dedupeId: true,
         });
         finalSelection = finalSelection.concat(extra);
+      }
+
+      if (typeof ctx.flushCacheIndex === 'function') {
+        ctx.flushCacheIndex();
       }
 
       return finalSelection.slice(0, limit).map(function (trk, idx) {
@@ -3326,7 +5001,7 @@ function createExtension(hostOverrides) {
         50
       );
 
-      const cacheKey = 'dz:search_tracks:' + deezer.normalizeText(cleanQuery) + ':' + safeLimit;
+      const cacheKey = 'dz:v2:search_tracks:' + deezer.normalizeText(cleanQuery) + ':' + safeLimit;
       const cached = ctx.cacheGet(cacheKey);
       if (cached && Array.isArray(cached.tracks)) {
         return cached;
@@ -3386,6 +5061,9 @@ function createExtension(hostOverrides) {
         total: Number.isFinite(Number(data && data.total)) ? Number(data.total) : tracks.length,
       };
       ctx.cacheSet(cacheKey, output, 3600);
+      if (typeof ctx.flushCacheIndex === 'function') {
+        ctx.flushCacheIndex();
+      }
       return output;
     },
   };
